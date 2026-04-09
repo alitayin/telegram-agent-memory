@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+.npm-cache/
+.mem0/
+.claude/
+.gstack/
+*.log
+.DS_Store
+.env
+.env.local
+*.tsbuildinfo
+*.db
+*.sqlite
+.vscode/
+.idea/
