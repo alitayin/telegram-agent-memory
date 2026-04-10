@@ -1,4 +1,4 @@
-const packageJson = require('../../package.json');
+import packageJson from '../../package.json';
 
 describe('package manifest', () => {
   it('should expose only the intended public entrypoints', () => {
@@ -21,6 +21,8 @@ describe('package manifest', () => {
   it('should rebuild before packing to avoid stale dist artifacts', () => {
     expect(packageJson.scripts.clean).toContain("rmSync('dist'");
     expect(packageJson.scripts.build).toBe('npm run clean && tsc -p tsconfig.build.json');
+    expect(packageJson.scripts.typecheck).toBe('tsc -p tsconfig.build.json --noEmit');
+    expect(packageJson.scripts.lint).toBe('eslint . --ext .ts');
     expect(packageJson.scripts.prepack).toBe('npm run build');
   });
 
@@ -28,5 +30,15 @@ describe('package manifest', () => {
     expect(packageJson.engines).toEqual({
       node: '>=18',
     });
+  });
+
+  it('should keep the dependency surface aligned with the file-first Telegram product', () => {
+    expect(packageJson.dependencies).toEqual({
+      openai: '^4.28.4',
+    });
+    expect(packageJson.devDependencies).not.toHaveProperty('@qdrant/js-client-rest');
+    expect(packageJson.devDependencies).not.toHaveProperty('better-sqlite3');
+    expect(packageJson.devDependencies).not.toHaveProperty('neo4j-driver');
+    expect(packageJson.devDependencies).not.toHaveProperty('grammy');
   });
 });

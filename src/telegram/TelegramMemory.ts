@@ -5,7 +5,6 @@ import { OpenAIProvider } from '../intelligence/OpenAIProvider';
 import type { LLMProvider } from '../intelligence/types';
 import type { MemoryLogger } from '../intelligence/logger';
 import {
-  StoredDailyLog,
   StoredMemoryFact,
   StoredProfile,
   TelegramFileMemoryStore,
@@ -36,7 +35,7 @@ export interface TelegramRecallOptions {
   recentDays?: number;
 }
 
-export interface TelegramPromptContextOptions extends TelegramRecallOptions {}
+export type TelegramPromptContextOptions = TelegramRecallOptions;
 
 export interface TelegramMemoryOpenAIConfig {
   apiKey: string;
@@ -129,7 +128,7 @@ export interface TelegramRecallResult {
   updatedAt: string;
 }
 
-export interface TelegramPromptMemory extends TelegramRecallResult {}
+export type TelegramPromptMemory = TelegramRecallResult;
 
 export interface BuildContextResult {
   text: string;

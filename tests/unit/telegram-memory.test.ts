@@ -13,7 +13,7 @@ import {
 import {
   MockLLMProvider,
   MockTelegramEmbeddingProvider,
-} from '../helpers/intelligent-memory-test-utils';
+} from '../helpers/telegram-memory-test-utils';
 import { TelegramEmbeddingProvider } from '../../src/telegram/local-index';
 
 async function makeTempDir(): Promise<string> {

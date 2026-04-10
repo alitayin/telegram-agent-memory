@@ -1,0 +1,194 @@
+[
+  {
+    "name": "skip-low-value-chatter",
+    "message": "哈哈哈哈",
+    "expected": {
+      "skipped": true,
+      "profile": 0,
+      "daily": 0
+    },
+    "payload": {
+      "should_store": false,
+      "profile_facts": [],
+      "daily_facts": []
+    }
+  },
+  {
+    "name": "profile-concise-style",
+    "message": "I prefer concise answers.",
+    "expected": {
+      "skipped": false,
+      "profile": 1,
+      "daily": 0
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [
+        {
+          "kind": "profile",
+          "summary": "Prefers concise answers",
+          "content": "The member prefers concise answers.",
+          "category": "style",
+          "tags": ["concise", "reply-style"],
+          "importance": 0.92,
+          "confidence": 0.97
+        }
+      ],
+      "daily_facts": []
+    }
+  },
+  {
+    "name": "daily-webhook-debugging",
+    "message": "I love hand-brew coffee, and today I am debugging the payment webhook.",
+    "expected": {
+      "skipped": false,
+      "profile": 1,
+      "daily": 1
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [
+        {
+          "kind": "profile",
+          "summary": "Likes hand-brew coffee",
+          "content": "The member likes hand-brew coffee.",
+          "category": "preference",
+          "tags": ["coffee"],
+          "importance": 0.72,
+          "confidence": 0.93
+        }
+      ],
+      "daily_facts": [
+        {
+          "kind": "daily",
+          "summary": "Debugging the payment webhook",
+          "content": "Today the member is debugging the payment webhook.",
+          "category": "work",
+          "tags": ["payment", "webhook", "debugging"],
+          "importance": 0.86,
+          "confidence": 0.95
+        }
+      ]
+    }
+  },
+  {
+    "name": "daily-shanghai-travel",
+    "message": "Tomorrow morning I will fly to Shanghai for a customer meeting.",
+    "expected": {
+      "skipped": false,
+      "profile": 0,
+      "daily": 1
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [],
+      "daily_facts": [
+        {
+          "kind": "daily",
+          "summary": "Flying to Shanghai for a customer meeting",
+          "content": "Tomorrow morning the member will fly to Shanghai for a customer meeting.",
+          "category": "travel",
+          "tags": ["shanghai", "travel", "client"],
+          "importance": 0.83,
+          "confidence": 0.94
+        }
+      ]
+    }
+  },
+  {
+    "name": "profile-concise-style-zh",
+    "message": "我更喜欢简洁一点的回复。",
+    "expected": {
+      "skipped": false,
+      "profile": 1,
+      "daily": 0
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [
+        {
+          "kind": "profile",
+          "summary": "偏好简洁回复",
+          "content": "这个成员偏好简洁一点的回复。",
+          "category": "style",
+          "tags": ["简洁", "回复风格"],
+          "importance": 0.91,
+          "confidence": 0.97
+        }
+      ],
+      "daily_facts": []
+    }
+  },
+  {
+    "name": "daily-payment-debugging-zh",
+    "message": "我今天在排查支付回调问题。",
+    "expected": {
+      "skipped": false,
+      "profile": 0,
+      "daily": 1
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [],
+      "daily_facts": [
+        {
+          "kind": "daily",
+          "summary": "支付回调问题排查中",
+          "content": "今天这个成员在排查支付回调问题。",
+          "category": "work",
+          "tags": ["支付", "回调", "排查"],
+          "importance": 0.85,
+          "confidence": 0.95
+        }
+      ]
+    }
+  },
+  {
+    "name": "daily-shanghai-client-mixed",
+    "message": "我明天要去 Shanghai 跟 client 开会。",
+    "expected": {
+      "skipped": false,
+      "profile": 0,
+      "daily": 1
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [],
+      "daily_facts": [
+        {
+          "kind": "daily",
+          "summary": "Shanghai client meeting tomorrow",
+          "content": "Tomorrow the member will be in Shanghai for a client meeting.",
+          "category": "travel",
+          "tags": ["Shanghai", "client", "meeting"],
+          "importance": 0.82,
+          "confidence": 0.94
+        }
+      ]
+    }
+  },
+  {
+    "name": "profile-mixed-style",
+    "message": "Reply 可以简短一点，不要太 official。",
+    "expected": {
+      "skipped": false,
+      "profile": 1,
+      "daily": 0
+    },
+    "payload": {
+      "should_store": true,
+      "profile_facts": [
+        {
+          "kind": "profile",
+          "summary": "Prefers short and less formal replies",
+          "content": "The member prefers short replies that do not sound too formal.",
+          "category": "style",
+          "tags": ["short", "formal"],
+          "importance": 0.88,
+          "confidence": 0.96
+        }
+      ],
+      "daily_facts": []
+    }
+  }
+]

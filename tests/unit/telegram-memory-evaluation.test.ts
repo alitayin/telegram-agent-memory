@@ -2,9 +2,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTelegramMemory } from '../../src/telegram/TelegramMemory';
-import type { LLMOptions, LLMProvider } from '../../src/intelligence/types';
+import type { LLMProvider } from '../../src/intelligence/types';
 import type { TelegramEmbeddingProvider } from '../../src/telegram/local-index';
-import { MockTelegramEmbeddingProvider } from '../helpers/intelligent-memory-test-utils';
+import { MockTelegramEmbeddingProvider } from '../helpers/telegram-memory-test-utils';
 
 type EvaluationCase = {
   name: string;
@@ -24,7 +24,7 @@ type EvaluationCase = {
 class FixtureLLMProvider implements LLMProvider {
   constructor(private readonly cases: Map<string, EvaluationCase>) {}
 
-  async generate(prompt: string, _options?: LLMOptions): Promise<string> {
+  async generate(prompt: string): Promise<string> {
     const message = prompt.match(/message:\s*"([\s\S]*?)"/)?.[1]?.trim() ?? '';
     const fixture = this.cases.get(message);
     if (!fixture) {

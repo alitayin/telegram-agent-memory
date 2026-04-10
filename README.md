@@ -3,6 +3,7 @@
 A file-first long-term memory library for Telegram bots.
 
 You only need an OpenAI API key. No external database is required.
+This package is intentionally scoped to Telegram memory. External vector databases, graph databases, and generic memory-platform APIs are not part of the public product contract.
 
 The default product flow is simple:
 
@@ -137,13 +138,17 @@ Run them with:
 
 ```bash
 npm run test:telegram-memory
+npm run lint
 ```
 
 ## Design Boundaries
 
-- The default product path is file-first and does not depend on Qdrant or Neo4j
-- The default product path uses an internal local embedding index instead of an external vector database
-- The default product path requires an LLM configuration
+- The library is file-first and does not use Qdrant, Neo4j, or another external vector database as part of the product path
+- `INDEX.json` is an internal local semantic index, not a public storage abstraction
+- The only supported public entrypoint is the Telegram-focused package root
+- Historical generic-memory modules now live under `legacy/` and are not part of the npm surface, the default tests, or the supported architecture
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the explicit product boundary.
 
 ## License
 
