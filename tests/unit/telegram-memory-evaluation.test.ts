@@ -46,7 +46,12 @@ class LexicalEmbeddingProvider implements TelegramEmbeddingProvider {
       const lower = text.toLowerCase();
       return [
         lower.includes('coffee') || text.includes('咖啡') ? 1 : 0,
-        lower.includes('payment') || lower.includes('webhook') || text.includes('支付') || text.includes('回调') ? 1 : 0,
+        lower.includes('payment') ||
+        lower.includes('webhook') ||
+        text.includes('支付') ||
+        text.includes('回调')
+          ? 1
+          : 0,
         lower.includes('shanghai') || text.includes('上海') ? 1 : 0,
         lower.includes('concise') || text.includes('简洁') || lower.includes('short') ? 1 : 0,
         lower.includes('client') || text.includes('客户') ? 1 : 0,
@@ -113,14 +118,20 @@ describe('TelegramMemory evaluation fixtures', () => {
       userId: 'user_context_eval',
       groupId: 'group_context_eval',
     });
-    await telegramMemory.remember('I love hand-brew coffee, and today I am debugging the payment webhook.', {
-      userId: 'user_context_eval',
-      groupId: 'group_context_eval',
-    });
-    await telegramMemory.remember('Tomorrow morning I will fly to Shanghai for a customer meeting.', {
-      userId: 'user_context_eval',
-      groupId: 'group_context_eval',
-    });
+    await telegramMemory.remember(
+      'I love hand-brew coffee, and today I am debugging the payment webhook.',
+      {
+        userId: 'user_context_eval',
+        groupId: 'group_context_eval',
+      },
+    );
+    await telegramMemory.remember(
+      'Tomorrow morning I will fly to Shanghai for a customer meeting.',
+      {
+        userId: 'user_context_eval',
+        groupId: 'group_context_eval',
+      },
+    );
 
     const webhookContext = await telegramMemory.context('Can you help with the webhook issue?', {
       userId: 'user_context_eval',
@@ -139,7 +150,7 @@ describe('TelegramMemory evaluation fixtures', () => {
     expect(travelContext.text).not.toContain('Debugging the payment webhook');
   });
 
-  it('should keep memory isolated per group even when the same userId is reused', async () => {
+  it('should share stable profile memory across groups while keeping daily memory group-specific', async () => {
     const rootDir = await makeTempDir();
     const fixtures = await loadFixtures();
     const fixtureMap = new Map(fixtures.map((fixture) => [fixture.message, fixture]));
@@ -158,10 +169,13 @@ describe('TelegramMemory evaluation fixtures', () => {
       userId: 'shared_user',
       groupId: 'group_alpha',
     });
-    await telegramMemory.remember('Tomorrow morning I will fly to Shanghai for a customer meeting.', {
-      userId: 'shared_user',
-      groupId: 'group_beta',
-    });
+    await telegramMemory.remember(
+      'Tomorrow morning I will fly to Shanghai for a customer meeting.',
+      {
+        userId: 'shared_user',
+        groupId: 'group_beta',
+      },
+    );
 
     const alphaContext = await telegramMemory.context('How should I respond?', {
       userId: 'shared_user',
@@ -174,7 +188,7 @@ describe('TelegramMemory evaluation fixtures', () => {
       userId: 'shared_user',
       groupId: 'group_beta',
     });
-    expect(betaContext.text).not.toContain('Prefers concise answers');
+    expect(betaContext.text).toContain('Prefers concise answers');
     expect(betaContext.text).toContain('Flying to Shanghai');
   });
 

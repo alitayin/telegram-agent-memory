@@ -4,7 +4,7 @@
 
 Common causes:
 
-- `OPENAI_API_KEY` is missing
+- the selected provider API key is missing
 - `TELEGRAM_MEMORY_DIR` is an empty string
 
 ## `preflight()` Failed
@@ -13,7 +13,7 @@ Check these first:
 
 - `config`
 - `storage`
-- `openai`
+- `llm`
 
 Recommended debug snippet:
 
@@ -35,17 +35,17 @@ Fixes:
 - confirm that the parent directory exists
 - confirm that the directory is not mounted read-only
 
-## OpenAI Extraction Failed
+## LLM Extraction Failed
 
 Symptoms:
 
 - memory extraction is skipped
-- OpenAI-related errors appear in logs
+- provider-related errors appear in logs
 
 Fixes:
 
-- check `OPENAI_API_KEY`
-- check `OPENAI_MODEL`
+- check `TELEGRAM_MEMORY_LLM_PROVIDER`
+- check the matching provider API key and model
 - check network access or proxy settings
 
 ## Memory Was Written but Recall Is Empty

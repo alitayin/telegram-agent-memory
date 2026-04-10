@@ -33,36 +33,45 @@ export class MockLLMProvider implements LLMProvider {
     if (options?.responseFormat === 'json_object') {
       const messageMatch = prompt.match(/User Message:\s*"([\s\S]*?)"/);
       const telegramMessageMatch = prompt.match(/message:\s*"([\s\S]*?)"/);
-      const text =
-        messageMatch?.[1]?.trim() ??
-        telegramMessageMatch?.[1]?.trim() ??
-        prompt.trim();
+      const text = messageMatch?.[1]?.trim() ?? telegramMessageMatch?.[1]?.trim() ?? prompt.trim();
       const lowerText = text.toLowerCase();
-      const profileFacts = text.length === 0 ? [] : [{
-        kind: 'profile',
-        summary: text.length > 24 ? text.slice(0, 24) : text,
-        content: text,
-        category:
-          lowerText.includes('coffee') || text.includes('咖啡')
-            ? 'beverage'
-            : lowerText.includes('beijing') || lowerText.includes('shanghai') || text.includes('北京') || text.includes('上海')
-              ? 'location'
-              : lowerText.includes('work') || text.includes('工作')
-                ? 'work'
-                : 'other',
-        importance: 0.8,
-        confidence: 0.95,
-        tags: lowerText.includes('coffee') || text.includes('咖啡') ? ['coffee'] : [],
-      }];
+      const profileFacts =
+        text.length === 0
+          ? []
+          : [
+              {
+                kind: 'profile',
+                summary: text.length > 24 ? text.slice(0, 24) : text,
+                content: text,
+                category:
+                  lowerText.includes('coffee') || text.includes('咖啡')
+                    ? 'beverage'
+                    : lowerText.includes('beijing') ||
+                        lowerText.includes('shanghai') ||
+                        text.includes('北京') ||
+                        text.includes('上海')
+                      ? 'location'
+                      : lowerText.includes('work') || text.includes('工作')
+                        ? 'work'
+                        : 'other',
+                importance: 0.8,
+                confidence: 0.95,
+                tags: lowerText.includes('coffee') || text.includes('咖啡') ? ['coffee'] : [],
+              },
+            ];
       return JSON.stringify({
         should_store: profileFacts.length > 0,
         profile_facts: profileFacts,
-        daily_facts: lowerText.includes('today') || lowerText.includes('yesterday') || text.includes('今天') || text.includes('昨天')
-          ? profileFacts.map((fact) => ({
-            ...fact,
-            kind: 'daily',
-          }))
-          : [],
+        daily_facts:
+          lowerText.includes('today') ||
+          lowerText.includes('yesterday') ||
+          text.includes('今天') ||
+          text.includes('昨天')
+            ? profileFacts.map((fact) => ({
+                ...fact,
+                kind: 'daily',
+              }))
+            : [],
       });
     }
 

@@ -15,15 +15,22 @@ describe('package manifest', () => {
   });
 
   it('should whitelist only release files needed for npm consumers', () => {
-    expect(packageJson.files).toEqual(['dist', 'README.md']);
+    expect(packageJson.files).toEqual(['dist', 'README.md', 'CHANGELOG.md']);
   });
 
   it('should rebuild before packing to avoid stale dist artifacts', () => {
     expect(packageJson.scripts.clean).toContain("rmSync('dist'");
     expect(packageJson.scripts.build).toBe('npm run clean && tsc -p tsconfig.build.json');
     expect(packageJson.scripts.typecheck).toBe('tsc -p tsconfig.build.json --noEmit');
+    expect(packageJson.scripts.format).toBe('prettier --write .');
+    expect(packageJson.scripts['format:check']).toBe('prettier --check .');
     expect(packageJson.scripts.lint).toBe('eslint . --ext .ts');
     expect(packageJson.scripts.prepack).toBe('npm run build');
+    expect(packageJson.scripts['pack:check']).toBe('npm pack --dry-run --cache .npm-cache');
+    expect(packageJson.scripts['release:check']).toBe('npm run verify && npm run pack:check');
+    expect(packageJson.scripts.verify).toBe(
+      'npm run format:check && npm run lint && npm run build && npm run typecheck && npm run test',
+    );
   });
 
   it('should declare the supported node runtime', () => {

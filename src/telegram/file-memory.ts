@@ -189,6 +189,40 @@ export class TelegramFileMemoryStore {
     });
   }
 
+  async listProfilesForUser(userId: string): Promise<StoredProfile[]> {
+    const groupsDir = path.join(this.rootDir, 'groups');
+    try {
+      const entries = await fs.readdir(groupsDir, { withFileTypes: true, encoding: 'utf8' });
+      const profiles: StoredProfile[] = [];
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+
+        const profilePath = this.profileJsonPath(entry.name, userId);
+        try {
+          const raw = await fs.readFile(profilePath, 'utf8');
+          profiles.push(JSON.parse(raw) as StoredProfile);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      return profiles;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return [];
+      }
+      throw error;
+    }
+  }
+
   async writeProfile(profile: StoredProfile): Promise<void> {
     const filePath = this.profileJsonPath(profile.actor.groupId, profile.actor.userId);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -283,10 +317,10 @@ export class TelegramFileMemoryStore {
           if (!entry.isFile() || !entry.name.endsWith('.json')) {
             continue;
           }
-          const payload = await readJsonFile<{ facts?: StoredMemoryFact[]; entries?: StoredMemoryFact[] }>(
-            fullPath,
-            {},
-          );
+          const payload = await readJsonFile<{
+            facts?: StoredMemoryFact[];
+            entries?: StoredMemoryFact[];
+          }>(fullPath, {});
           const fact =
             payload.facts?.find((item) => item.id === memoryId) ??
             payload.entries?.find((item) => item.id === memoryId);
@@ -308,7 +342,10 @@ export class TelegramFileMemoryStore {
     return search(groupsDir);
   }
 
-  async getUserStats(groupId: string, userId: string): Promise<{
+  async getUserStats(
+    groupId: string,
+    userId: string,
+  ): Promise<{
     profileFacts: number;
     dailyFacts: number;
     totalFacts: number;
@@ -317,10 +354,9 @@ export class TelegramFileMemoryStore {
     const profile = await this.readProfile(groupId, userId);
     const dailies = await this.listRecentDailyLogs(groupId, userId, 3650);
     const dailyFacts = dailies.reduce((sum, daily) => sum + daily.entries.length, 0);
-    const timestamps = [
-      profile.updatedAt,
-      ...dailies.map((daily) => daily.updatedAt),
-    ].filter((value) => value && value !== new Date(0).toISOString());
+    const timestamps = [profile.updatedAt, ...dailies.map((daily) => daily.updatedAt)].filter(
+      (value) => value && value !== new Date(0).toISOString(),
+    );
     timestamps.sort();
 
     return {

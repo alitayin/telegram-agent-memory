@@ -14,7 +14,14 @@ import {
   MockLLMProvider,
   MockTelegramEmbeddingProvider,
 } from '../helpers/telegram-memory-test-utils';
-import { TelegramEmbeddingProvider } from '../../src/telegram/local-index';
+import {
+  buildEmbeddingInput,
+  cosineSimilarity,
+  LocalEmbeddingProvider,
+  OpenAIEmbeddingProvider,
+  TelegramEmbeddingProvider,
+  tokenizeQuery,
+} from '../../src/telegram/local-index';
 
 async function makeTempDir(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), 'telegram-memory-'));
@@ -35,15 +42,17 @@ class ScenarioLLMProvider extends MockLLMProvider {
     if (lower.includes('concise')) {
       return JSON.stringify({
         should_store: true,
-        profile_facts: [{
-          kind: 'profile',
-          summary: 'Prefers concise answers',
-          content: 'The member prefers concise answers.',
-          category: 'personal',
-          tags: ['style', 'concise'],
-          importance: 0.9,
-          confidence: 0.95,
-        }],
+        profile_facts: [
+          {
+            kind: 'profile',
+            summary: 'Prefers concise answers',
+            content: 'The member prefers concise answers.',
+            category: 'personal',
+            tags: ['style', 'concise'],
+            importance: 0.9,
+            confidence: 0.95,
+          },
+        ],
         daily_facts: [],
       });
     }
@@ -52,15 +61,17 @@ class ScenarioLLMProvider extends MockLLMProvider {
       return JSON.stringify({
         should_store: true,
         profile_facts: [],
-        daily_facts: [{
-          kind: 'daily',
-          summary: 'Debugging the payment webhook',
-          content: 'Today the member is debugging the payment webhook.',
-          category: 'work',
-          tags: ['payment', 'webhook', 'debugging'],
-          importance: 0.82,
-          confidence: 0.93,
-        }],
+        daily_facts: [
+          {
+            kind: 'daily',
+            summary: 'Debugging the payment webhook',
+            content: 'Today the member is debugging the payment webhook.',
+            category: 'work',
+            tags: ['payment', 'webhook', 'debugging'],
+            importance: 0.82,
+            confidence: 0.93,
+          },
+        ],
       });
     }
 
@@ -87,6 +98,42 @@ class InvalidJsonLLMProvider extends MockLLMProvider {
 }
 
 describe('TelegramMemory', () => {
+  it('should support local embeddings as the default semantic index backend', async () => {
+    const embedder = new LocalEmbeddingProvider({ dimensions: 8 });
+    const vectors = await embedder.embed(['coffee in Beijing', 'coffee in Beijing', '']);
+
+    expect(embedder.model).toBe('local-hash-8');
+    expect(vectors).toHaveLength(3);
+    expect(vectors[0]).toHaveLength(8);
+    expect(vectors[0]).toEqual(vectors[1]);
+    expect(vectors[2]).toEqual(new Array(8).fill(0));
+  });
+
+  it('should expose embedding helpers for lexical ranking', async () => {
+    expect(
+      buildEmbeddingInput({
+        summary: 'Prefers concise answers',
+        content: 'The member prefers concise answers.',
+        category: 'style',
+        tags: ['concise', 'reply-style'],
+      }),
+    ).toContain('Prefers concise answers');
+    expect(tokenizeQuery('Reply style, concise answers, concise!')).toEqual([
+      'reply',
+      'style',
+      'concise',
+      'answers',
+    ]);
+    expect(cosineSimilarity([1, 0], [1, 0])).toBe(1);
+    expect(cosineSimilarity([], [1, 0])).toBe(0);
+
+    const remoteEmbedder = new OpenAIEmbeddingProvider({
+      apiKey: 'sk-test',
+      model: 'text-embedding-3-small',
+    });
+    await expect(remoteEmbedder.embed([])).resolves.toEqual([]);
+  });
+
   it('should write profile and daily memory files from extracted facts', async () => {
     const rootDir = await makeTempDir();
     const telegramMemory = await createTelegramMemory(
@@ -97,14 +144,11 @@ describe('TelegramMemory', () => {
       makeDeps(),
     );
 
-    const result = await telegramMemory.remember(
-      'I like coffee and now work in Beijing.',
-      {
-        userId: 'tg_user_1',
-        groupId: 'tg_group_1',
-        username: 'alice',
-      },
-    );
+    const result = await telegramMemory.remember('I like coffee and now work in Beijing.', {
+      userId: 'tg_user_1',
+      groupId: 'tg_group_1',
+      username: 'alice',
+    });
 
     expect(result.skipped).toBe(false);
     expect(result.summary.added).toBeGreaterThan(0);
@@ -189,7 +233,9 @@ describe('TelegramMemory', () => {
       'tg_user_merge',
       'PROFILE.json',
     );
-    const profile = JSON.parse(await fs.readFile(profilePath, 'utf8')) as { facts: Array<{ summary: string }> };
+    const profile = JSON.parse(await fs.readFile(profilePath, 'utf8')) as {
+      facts: Array<{ summary: string }>;
+    };
     expect(profile.facts).toHaveLength(1);
     expect(profile.facts[0]?.summary).toContain('Prefers concise answers');
   });
@@ -275,6 +321,71 @@ describe('TelegramMemory', () => {
     expect(styleContext.text).not.toContain('payment webhook');
   });
 
+  it('should share stable profile memory across groups by default while keeping daily memory group-scoped', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_shared_profile',
+      groupId: 'group_alpha',
+    });
+    await telegramMemory.remember('Today I am debugging the payment webhook.', {
+      userId: 'tg_shared_profile',
+      groupId: 'group_beta',
+    });
+
+    const betaContext = await telegramMemory.context('How should I reply to this user?', {
+      userId: 'tg_shared_profile',
+      groupId: 'group_beta',
+    });
+    expect(betaContext.text).toContain('Prefers concise answers');
+    expect(betaContext.text).not.toContain('payment webhook');
+
+    const betaWorkContext = await telegramMemory.context('Can you help with the webhook issue?', {
+      userId: 'tg_shared_profile',
+      groupId: 'group_beta',
+    });
+    expect(betaWorkContext.text).toContain('Prefers concise answers');
+    expect(betaWorkContext.text).toContain('payment webhook');
+  });
+
+  it('should allow disabling cross-group profile sharing', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+        behavior: {
+          shareProfileAcrossGroups: false,
+        },
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_group_isolated',
+      groupId: 'group_alpha',
+    });
+
+    const betaContext = await telegramMemory.context('How should I reply to this user?', {
+      userId: 'tg_group_isolated',
+      groupId: 'group_beta',
+    });
+    expect(betaContext.text).toContain('No saved profile yet.');
+  });
+
   it('should refresh the local index after memory deletion', async () => {
     const rootDir = await makeTempDir();
     const telegramMemory = await createTelegramMemory(
@@ -288,10 +399,13 @@ describe('TelegramMemory', () => {
       },
     );
 
-    const rememberResult = await telegramMemory.remember('Today I am debugging the payment webhook.', {
-      userId: 'tg_user_delete',
-      groupId: 'tg_group_delete',
-    });
+    const rememberResult = await telegramMemory.remember(
+      'Today I am debugging the payment webhook.',
+      {
+        userId: 'tg_user_delete',
+        groupId: 'tg_group_delete',
+      },
+    );
     const dailyId = rememberResult.dailyFacts[0]?.id;
     expect(dailyId).toBeTruthy();
 
@@ -358,10 +472,13 @@ describe('TelegramMemory', () => {
       },
     );
 
-    const rememberResult = await telegramMemory.remember('Today I am debugging the payment webhook.', {
-      userId: 'tg_user_update',
-      groupId: 'tg_group_update',
-    });
+    const rememberResult = await telegramMemory.remember(
+      'Today I am debugging the payment webhook.',
+      {
+        userId: 'tg_user_update',
+        groupId: 'tg_group_update',
+      },
+    );
     const dailyId = rememberResult.dailyFacts[0]?.id;
     expect(dailyId).toBeTruthy();
 
@@ -432,14 +549,60 @@ describe('TelegramMemory', () => {
     const config = telegramMemoryConfigFromEnv({
       env: {
         OPENAI_API_KEY: 'sk-test',
+        OPENAI_BASE_URL: 'https://openrouter.ai/api/v1',
+        OPENAI_EMBEDDING_MODEL: 'text-embedding-3-small',
+        OPENROUTER_HTTP_REFERER: 'https://example.com/app',
+        OPENROUTER_APP_NAME: 'telegram-agent-memory',
         TELEGRAM_MEMORY_DIR: './tmp/memory',
         TELEGRAM_MEMORY_RECENT_DAYS: '5',
+        TELEGRAM_MEMORY_SHARE_PROFILE_ACROSS_GROUPS: 'false',
       },
     });
 
     expect(config.apiKey).toBe('sk-test');
+    expect(config.baseURL).toBe('https://openrouter.ai/api/v1');
+    expect(config.embeddingModel).toBe('text-embedding-3-small');
+    expect(config.headers).toEqual({
+      'HTTP-Referer': 'https://example.com/app',
+      'X-Title': 'telegram-agent-memory',
+    });
     expect(config.dir).toBe('./tmp/memory');
     expect(config.behavior?.recentDays).toBe(5);
+    expect(config.behavior?.shareProfileAcrossGroups).toBe(false);
+  });
+
+  it('should ignore invalid optional environment values gracefully', () => {
+    const config = telegramMemoryConfigFromEnv({
+      env: {
+        OPENAI_API_KEY: 'sk-test',
+        OPENAI_HEADERS_JSON: '{not-valid-json',
+        TELEGRAM_MEMORY_SHARE_PROFILE_ACROSS_GROUPS: 'sometimes',
+      },
+    });
+
+    expect(config.apiKey).toBe('sk-test');
+    expect(config.headers).toBeUndefined();
+    expect(config.behavior?.shareProfileAcrossGroups).toBeUndefined();
+  });
+
+  it('should build Anthropic config from environment variables', () => {
+    const config = telegramMemoryConfigFromEnv({
+      env: {
+        TELEGRAM_MEMORY_LLM_PROVIDER: 'anthropic',
+        ANTHROPIC_API_KEY: 'anthropic-test-key',
+        ANTHROPIC_MODEL: 'claude-3-5-sonnet-latest',
+        ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
+        ANTHROPIC_HEADERS_JSON: '{"anthropic-beta":"tools-2024-04-04"}',
+      },
+    });
+
+    expect(config.provider).toBe('anthropic');
+    expect(config.anthropic?.apiKey).toBe('anthropic-test-key');
+    expect(config.anthropic?.model).toBe('claude-3-5-sonnet-latest');
+    expect(config.anthropic?.baseURL).toBe('https://api.anthropic.com');
+    expect(config.anthropic?.headers).toEqual({
+      'anthropic-beta': 'tools-2024-04-04',
+    });
   });
 
   it('should create TelegramMemory from environment variables', async () => {
@@ -465,6 +628,40 @@ describe('TelegramMemory', () => {
     });
 
     expect(results.some((result) => result.content.toLowerCase().includes('sushi'))).toBe(true);
+  });
+
+  it('should support OpenAI-compatible provider configuration without injected dependencies', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = new TelegramMemory({
+      apiKey: 'sk-test',
+      dir: rootDir,
+      baseURL: 'https://openrouter.ai/api/v1',
+      embeddingModel: 'text-embedding-3-small',
+      headers: {
+        'HTTP-Referer': 'https://example.com/app',
+        'X-Title': 'telegram-agent-memory',
+      },
+    });
+
+    const report = await telegramMemory.preflight();
+    expect(report.ok).toBe(true);
+    expect(report.checks.some((check) => check.name === 'llm' && check.ok)).toBe(true);
+  });
+
+  it('should support Anthropic provider configuration without injected dependencies', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = new TelegramMemory({
+      provider: 'anthropic',
+      dir: rootDir,
+      anthropic: {
+        apiKey: 'anthropic-test-key',
+        model: 'claude-3-5-haiku-latest',
+      },
+    });
+
+    const report = await telegramMemory.preflight();
+    expect(report.ok).toBe(true);
+    expect(report.checks.some((check) => check.name === 'llm' && check.ok)).toBe(true);
   });
 
   it('should support startup logger hooks', async () => {
@@ -549,7 +746,7 @@ describe('TelegramMemory', () => {
     expect(report.ok).toBe(true);
     expect(report.checks.some((check) => check.name === 'config' && check.ok)).toBe(true);
     expect(report.checks.some((check) => check.name === 'storage' && check.ok)).toBe(true);
-    expect(report.checks.some((check) => check.name === 'openai' && check.ok)).toBe(true);
+    expect(report.checks.some((check) => check.name === 'llm' && check.ok)).toBe(true);
   });
 
   it('should keep the root package export product-focused', async () => {

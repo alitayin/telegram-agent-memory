@@ -5,6 +5,7 @@
 Minimum required:
 
 ```bash
+TELEGRAM_MEMORY_LLM_PROVIDER=openai
 OPENAI_API_KEY=sk-...
 ```
 
@@ -12,6 +13,13 @@ Common optional variables:
 
 ```bash
 OPENAI_MODEL=gpt-4o-mini
+OPENAI_BASE_URL=
+OPENAI_EMBEDDING_MODEL=
+OPENAI_HEADERS_JSON=
+ANTHROPIC_API_KEY=
+ANTHROPIC_MODEL=claude-3-5-haiku-latest
+ANTHROPIC_BASE_URL=
+ANTHROPIC_HEADERS_JSON=
 TELEGRAM_MEMORY_DIR=./data/telegram-memory
 TELEGRAM_MEMORY_POLICY=Remember user preferences and important status changes. Ignore filler chat.
 TELEGRAM_MEMORY_RECENT_DAYS=3
@@ -61,7 +69,7 @@ That is where the actual long-term memory lives.
 
 ## 6. Monitor These Signals
 
-- OpenAI call failures
+- LLM provider call failures
 - memory directory write failures
 - `preflight()` failures
 - abnormal per-user memory growth

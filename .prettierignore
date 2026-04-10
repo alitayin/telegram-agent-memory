@@ -1,0 +1,5 @@
+coverage/
+dist/
+legacy/
+node_modules/
+.npm-cache/

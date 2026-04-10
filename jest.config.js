@@ -7,11 +7,7 @@ module.exports = {
     '**/telegram-memory.test.ts',
     '**/telegram-memory-evaluation.test.ts',
   ],
-  collectCoverageFrom: [
-    'src/index.ts',
-    'src/telegram/**/*.ts',
-    '!src/**/*.d.ts',
-  ],
+  collectCoverageFrom: ['src/index.ts', 'src/telegram/**/*.ts', '!src/**/*.d.ts'],
   coverageDirectory: 'coverage',
   coverageThreshold: {
     global: {

@@ -1,16 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { AnthropicProvider } from '../intelligence/AnthropicProvider';
 import { OpenAIProvider } from '../intelligence/OpenAIProvider';
 import type { LLMProvider } from '../intelligence/types';
 import type { MemoryLogger } from '../intelligence/logger';
-import {
-  StoredMemoryFact,
-  StoredProfile,
-  TelegramFileMemoryStore,
-} from './file-memory';
+import { StoredMemoryFact, StoredProfile, TelegramFileMemoryStore } from './file-memory';
 import {
   buildEmbeddingInput,
+  LocalEmbeddingProvider,
   OpenAIEmbeddingProvider,
   scoreIndexedEntry,
   StoredLocalIndex,
@@ -41,6 +39,15 @@ export interface TelegramMemoryOpenAIConfig {
   apiKey: string;
   model?: string;
   baseURL?: string;
+  embeddingModel?: string;
+  headers?: Record<string, string>;
+}
+
+export interface TelegramMemoryAnthropicConfig {
+  apiKey: string;
+  model?: string;
+  baseURL?: string;
+  headers?: Record<string, string>;
 }
 
 export interface TelegramMemoryStorageConfig {
@@ -51,15 +58,20 @@ export interface TelegramMemoryBehaviorConfig {
   recentDays?: number;
   maxProfileFacts?: number;
   maxFactsPerMessage?: number;
+  shareProfileAcrossGroups?: boolean;
 }
 
 export interface TelegramMemoryConfig {
+  provider?: 'openai' | 'anthropic';
   apiKey?: string;
   model?: string;
   baseURL?: string;
+  embeddingModel?: string;
+  headers?: Record<string, string>;
   dir?: string;
   whatToRemember?: string;
   openai?: TelegramMemoryOpenAIConfig;
+  anthropic?: TelegramMemoryAnthropicConfig;
   storage?: TelegramMemoryStorageConfig;
   behavior?: TelegramMemoryBehaviorConfig;
 }
@@ -86,14 +98,14 @@ export type TelegramMemoryLogger = MemoryLogger;
 export interface TelegramMemoryHealthReport {
   ok: boolean;
   checks: Array<{
-    name: 'storage' | 'openai';
+    name: 'storage' | 'llm';
     ok: boolean;
     message?: string;
   }>;
 }
 
 export interface TelegramMemoryPreflightCheck {
-  name: 'config' | 'storage' | 'openai';
+  name: 'config' | 'storage' | 'llm';
   ok: boolean;
   fatal: boolean;
   message?: string;
@@ -168,6 +180,7 @@ const DEFAULT_MAX_FACTS_PER_MESSAGE = 8;
 const DEFAULT_PROFILE_CONTEXT_FACTS = 6;
 const DEFAULT_DAILY_CONTEXT_FACTS = 5;
 const DAILY_RECALL_MIN_SCORE = 0.45;
+const DEFAULT_SHARE_PROFILE_ACROSS_GROUPS = true;
 
 function clampImportance(value: number | undefined): number {
   if (typeof value !== 'number' || Number.isNaN(value)) {
@@ -181,11 +194,7 @@ function normalizeTags(tags: string[] | undefined): string[] {
     return [];
   }
   return Array.from(
-    new Set(
-      tags
-        .map((tag) => String(tag).trim().toLowerCase())
-        .filter(Boolean),
-    ),
+    new Set(tags.map((tag) => String(tag).trim().toLowerCase()).filter(Boolean)),
   ).slice(0, 8);
 }
 
@@ -251,29 +260,46 @@ export class TelegramMemory {
   private readonly recentDays: number;
   private readonly maxProfileFacts: number;
   private readonly maxFactsPerMessage: number;
+  private readonly shareProfileAcrossGroups: boolean;
+  private readonly provider: 'openai' | 'anthropic';
   private readonly rawConfig: TelegramMemoryConfig;
   private readonly whatToRemember?: string;
 
-  constructor(
-    config: TelegramMemoryConfig,
-    deps: TelegramMemoryDependencies = {},
-  ) {
+  constructor(config: TelegramMemoryConfig, deps: TelegramMemoryDependencies = {}) {
     assertValidTelegramMemoryConfig(config);
     this.rawConfig = normalizeTelegramMemoryConfig(config);
+    this.provider = this.rawConfig.provider ?? 'openai';
     this.logger = deps.logger;
     this.now = deps.now ?? (() => new Date());
     this.rootDir = path.resolve(this.rawConfig.storage?.rootDir ?? DEFAULT_STORAGE_DIR);
     this.store = deps.store ?? new TelegramFileMemoryStore(this.rootDir);
-    this.llm = deps.llm ?? new OpenAIProvider({
-      apiKey: this.rawConfig.openai!.apiKey,
-      model: this.rawConfig.openai?.model,
-      baseURL: this.rawConfig.openai?.baseURL,
-      logger: deps.logger,
-    });
-    this.embedder = deps.embedder ?? new OpenAIEmbeddingProvider({
-      apiKey: this.rawConfig.openai!.apiKey,
-      baseURL: this.rawConfig.openai?.baseURL,
-    });
+    this.llm =
+      deps.llm ??
+      (this.provider === 'anthropic'
+        ? new AnthropicProvider({
+            apiKey: this.rawConfig.anthropic!.apiKey,
+            model: this.rawConfig.anthropic?.model,
+            baseURL: this.rawConfig.anthropic?.baseURL,
+            headers: this.rawConfig.anthropic?.headers,
+            logger: deps.logger,
+          })
+        : new OpenAIProvider({
+            apiKey: this.rawConfig.openai!.apiKey,
+            model: this.rawConfig.openai?.model,
+            baseURL: this.rawConfig.openai?.baseURL,
+            headers: this.rawConfig.openai?.headers,
+            logger: deps.logger,
+          }));
+    this.embedder =
+      deps.embedder ??
+      (this.rawConfig.openai?.embeddingModel
+        ? new OpenAIEmbeddingProvider({
+            apiKey: this.rawConfig.openai!.apiKey,
+            baseURL: this.rawConfig.openai?.baseURL,
+            model: this.rawConfig.openai?.embeddingModel,
+            headers: this.rawConfig.openai?.headers,
+          })
+        : new LocalEmbeddingProvider());
     this.recentDays = Math.max(1, this.rawConfig.behavior?.recentDays ?? DEFAULT_RECENT_DAYS);
     this.maxProfileFacts = Math.max(
       1,
@@ -283,10 +309,15 @@ export class TelegramMemory {
       1,
       this.rawConfig.behavior?.maxFactsPerMessage ?? DEFAULT_MAX_FACTS_PER_MESSAGE,
     );
+    this.shareProfileAcrossGroups =
+      this.rawConfig.behavior?.shareProfileAcrossGroups ?? DEFAULT_SHARE_PROFILE_ACROSS_GROUPS;
     this.whatToRemember = this.rawConfig.whatToRemember?.trim() || undefined;
   }
 
-  async rememberTelegramMessage(message: string, actor: TelegramActor): Promise<TelegramRememberResult> {
+  async rememberTelegramMessage(
+    message: string,
+    actor: TelegramActor,
+  ): Promise<TelegramRememberResult> {
     await this.store.ensureReady();
 
     const extraction = await this.extractFacts(message, actor);
@@ -313,8 +344,16 @@ export class TelegramMemory {
     const dateKey = formatDateKey(now);
 
     const profile = await this.store.readProfile(actor.groupId, actor.userId);
+    const effectiveProfileFacts = await this.collectProfileFacts(actor.groupId, actor.userId);
     profile.actor.username = actor.username ?? profile.actor.username;
-    const mergedProfile = this.mergeProfileFacts(profile, profileFacts, actor, message, isoNow);
+    const mergedProfile = this.mergeProfileFacts(
+      profile,
+      effectiveProfileFacts,
+      profileFacts,
+      actor,
+      message,
+      isoNow,
+    );
     profile.facts = mergedProfile.nextFacts;
     profile.updatedAt = isoNow;
     await this.store.writeProfile(profile);
@@ -328,7 +367,15 @@ export class TelegramMemory {
         nowIso: isoNow,
         kind: 'daily',
         path: this.store.toRelativePath(
-          path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'memory', `${dateKey}.md`),
+          path.join(
+            this.rootDir,
+            'groups',
+            actor.groupId,
+            'members',
+            actor.userId,
+            'memory',
+            `${dateKey}.md`,
+          ),
         ),
       }),
     );
@@ -363,32 +410,37 @@ export class TelegramMemory {
 
   async recall(query: string, options: TelegramRecallOptions): Promise<TelegramRecallResult[]> {
     const facts = await this.searchIndexedFacts(query, options);
-    return facts
-      .slice(0, Math.max(1, options.limit ?? 8))
-      .map((fact) => ({
-        id: fact.id,
-        kind: fact.kind,
-        content: fact.content,
-        summary: fact.summary,
-        category: fact.category,
-        importance: fact.importance,
-        score: fact.score,
-        path: fact.path,
-        updatedAt: fact.updatedAt,
-      }));
+    return facts.slice(0, Math.max(1, options.limit ?? 8)).map((fact) => ({
+      id: fact.id,
+      kind: fact.kind,
+      content: fact.content,
+      summary: fact.summary,
+      category: fact.category,
+      importance: fact.importance,
+      score: fact.score,
+      path: fact.path,
+      updatedAt: fact.updatedAt,
+    }));
   }
 
-  async buildPromptContext(query: string, options: TelegramPromptContextOptions): Promise<BuildContextResult> {
-    const profile = await this.store.readProfile(options.groupId, options.userId);
+  async buildPromptContext(
+    query: string,
+    options: TelegramPromptContextOptions,
+  ): Promise<BuildContextResult> {
     const stableProfileFacts = this.store
-      .sortFactsByUpdatedAt(profile.facts)
-      .sort((left, right) => right.importance - left.importance || scoreFact(right, query) - scoreFact(left, query))
+      .sortFactsByUpdatedAt(await this.collectProfileFacts(options.groupId, options.userId))
+      .sort(
+        (left, right) =>
+          right.importance - left.importance || scoreFact(right, query) - scoreFact(left, query),
+      )
       .slice(0, DEFAULT_PROFILE_CONTEXT_FACTS);
-    const recentMemories = (await this.searchIndexedFacts(query, {
-      ...options,
-      includeProfile: false,
-      limit: DEFAULT_DAILY_CONTEXT_FACTS,
-    }))
+    const recentMemories = (
+      await this.searchIndexedFacts(query, {
+        ...options,
+        includeProfile: false,
+        limit: DEFAULT_DAILY_CONTEXT_FACTS,
+      })
+    )
       .filter((fact) => fact.kind === 'daily' && fact.score >= DAILY_RECALL_MIN_SCORE)
       .slice(0, DEFAULT_DAILY_CONTEXT_FACTS);
 
@@ -418,7 +470,9 @@ export class TelegramMemory {
     } else {
       lines.push('Member profile:');
       for (const fact of stableProfileFacts) {
-        lines.push(`- ${fact.summary} | category=${fact.category} | importance=${fact.importance.toFixed(2)}`);
+        lines.push(
+          `- ${fact.summary} | category=${fact.category} | importance=${fact.importance.toFixed(2)}`,
+        );
       }
     }
 
@@ -447,20 +501,38 @@ export class TelegramMemory {
     return this.buildPromptContext(query, options);
   }
 
-  async getUserMemoryStats(userId: string, groupId: string): Promise<{
+  async getUserMemoryStats(
+    userId: string,
+    groupId: string,
+  ): Promise<{
     profileFacts: number;
     dailyFacts: number;
     totalFacts: number;
     lastUpdatedAt?: string;
   }> {
-    return this.store.getUserStats(groupId, userId);
+    const stats = await this.store.getUserStats(groupId, userId);
+    const profileFacts = await this.collectProfileFacts(groupId, userId);
+    const profileTimestamps = profileFacts.map((fact) => fact.updatedAt);
+    const timestamps = [...profileTimestamps, stats.lastUpdatedAt]
+      .filter(Boolean)
+      .sort() as string[];
+
+    return {
+      profileFacts: profileFacts.length,
+      dailyFacts: stats.dailyFacts,
+      totalFacts: profileFacts.length + stats.dailyFacts,
+      lastUpdatedAt: timestamps.at(-1),
+    };
   }
 
   async getMemory(memoryId: string): Promise<StoredMemoryFact | null> {
     return this.store.getFactById(memoryId);
   }
 
-  async updateMemory(memoryId: string, updates: Partial<Pick<StoredMemoryFact, 'content' | 'summary' | 'importance' | 'tags'>>): Promise<StoredMemoryFact | null> {
+  async updateMemory(
+    memoryId: string,
+    updates: Partial<Pick<StoredMemoryFact, 'content' | 'summary' | 'importance' | 'tags'>>,
+  ): Promise<StoredMemoryFact | null> {
     const existing = await this.store.getFactById(memoryId);
     if (!existing) {
       return null;
@@ -574,11 +646,14 @@ export class TelegramMemory {
       });
     }
 
-    const apiKey = this.rawConfig.openai?.apiKey?.trim() ?? '';
+    const apiKey =
+      this.provider === 'anthropic'
+        ? (this.rawConfig.anthropic?.apiKey?.trim() ?? '')
+        : (this.rawConfig.openai?.apiKey?.trim() ?? '');
     checks.push({
-      name: 'openai',
+      name: 'llm',
       ok: Boolean(apiKey),
-      message: apiKey ? undefined : 'OpenAI API key is missing.',
+      message: apiKey ? undefined : 'LLM provider API key is missing.',
     });
 
     return {
@@ -604,7 +679,7 @@ export class TelegramMemory {
 
     const health = await this.checkHealth();
     const storage = health.checks.find((check) => check.name === 'storage');
-    const openai = health.checks.find((check) => check.name === 'openai');
+    const llm = health.checks.find((check) => check.name === 'llm');
 
     checks.push({
       name: 'storage',
@@ -613,10 +688,10 @@ export class TelegramMemory {
       message: storage?.message ?? 'Storage is writable.',
     });
     checks.push({
-      name: 'openai',
-      ok: openai?.ok ?? false,
+      name: 'llm',
+      ok: llm?.ok ?? false,
       fatal: true,
-      message: openai?.message ?? 'OpenAI configuration is available.',
+      message: llm?.message ?? 'LLM provider configuration is available.',
     });
 
     const report = {
@@ -676,6 +751,7 @@ export class TelegramMemory {
 
   private mergeProfileFacts(
     profile: StoredProfile,
+    effectiveProfileFacts: StoredMemoryFact[],
     incomingFacts: ExtractionFact[],
     actor: TelegramActor,
     sourceText: string,
@@ -685,7 +761,11 @@ export class TelegramMemory {
     addedFacts: StoredMemoryFact[];
   } {
     const bySummary = new Map<string, StoredMemoryFact>();
+    const effectiveBySummary = new Map<string, StoredMemoryFact>();
     const addedFacts: StoredMemoryFact[] = [];
+    for (const fact of effectiveProfileFacts) {
+      effectiveBySummary.set(fact.summary.trim().toLowerCase(), fact);
+    }
     for (const fact of profile.facts) {
       bySummary.set(fact.summary.trim().toLowerCase(), fact);
     }
@@ -701,20 +781,24 @@ export class TelegramMemory {
           path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'PROFILE.md'),
         ),
       });
-      const existing = bySummary.get(key);
-      if (!existing) {
+      const existingInCurrentGroup = bySummary.get(key);
+      const existingEffective = effectiveBySummary.get(key);
+      if (!existingInCurrentGroup && !existingEffective) {
         bySummary.set(key, mapped);
         addedFacts.push(mapped);
         continue;
       }
+      if (!existingInCurrentGroup) {
+        continue;
+      }
       bySummary.set(key, {
-        ...existing,
+        ...existingInCurrentGroup,
         content: mapped.content,
         summary: mapped.summary,
         category: mapped.category,
-        tags: normalizeTags([...existing.tags, ...mapped.tags]),
-        importance: Math.max(existing.importance, mapped.importance),
-        confidence: Math.max(existing.confidence, mapped.confidence),
+        tags: normalizeTags([...existingInCurrentGroup.tags, ...mapped.tags]),
+        importance: Math.max(existingInCurrentGroup.importance, mapped.importance),
+        confidence: Math.max(existingInCurrentGroup.confidence, mapped.confidence),
         updatedAt: nowIso,
         sourceText: mapped.sourceText,
       });
@@ -785,12 +869,12 @@ export class TelegramMemory {
         const indexed = indexedById.get(fact.id);
         const score = indexed
           ? scoreIndexedEntry({
-            entry: indexed,
-            query,
-            queryTokens,
-            queryEmbedding,
-            now,
-          })
+              entry: indexed,
+              query,
+              queryTokens,
+              queryEmbedding,
+              now,
+            })
           : scoreFact(fact, query);
         return {
           id: fact.id,
@@ -804,7 +888,11 @@ export class TelegramMemory {
           updatedAt: fact.updatedAt,
         };
       })
-      .sort((left, right) => right.score - left.score || new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime())
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime(),
+      )
       .slice(0, limit);
   }
 
@@ -814,12 +902,11 @@ export class TelegramMemory {
     recentDays: number,
     includeProfile: boolean,
   ): Promise<StoredMemoryFact[]> {
-    const profile = await this.store.readProfile(groupId, userId);
     const dailies = await this.store.listRecentDailyLogs(groupId, userId, recentDays);
     const facts: StoredMemoryFact[] = [];
 
     if (includeProfile) {
-      facts.push(...profile.facts);
+      facts.push(...(await this.collectProfileFacts(groupId, userId)));
     }
     for (const daily of dailies) {
       facts.push(...daily.entries);
@@ -831,8 +918,14 @@ export class TelegramMemory {
   private async ensureLocalIndex(groupId: string, userId: string): Promise<StoredLocalIndex> {
     const current = await this.store.readLocalIndex(groupId, userId);
     const facts = await this.collectFactsForUser(groupId, userId, 3650, true);
-    const factFingerprint = facts.map((fact) => `${fact.id}:${fact.updatedAt}`).sort().join('|');
-    const indexFingerprint = current.entries.map((entry) => `${entry.factId}:${entry.updatedAt}`).sort().join('|');
+    const factFingerprint = facts
+      .map((fact) => `${fact.id}:${fact.updatedAt}`)
+      .sort()
+      .join('|');
+    const indexFingerprint = current.entries
+      .map((entry) => `${entry.factId}:${entry.updatedAt}`)
+      .sort()
+      .join('|');
 
     if (current.model === this.embedder.model && factFingerprint === indexFingerprint) {
       return current;
@@ -841,11 +934,14 @@ export class TelegramMemory {
     try {
       return await this.rebuildLocalIndex(groupId, userId, current, facts);
     } catch (error) {
-      this.logger?.warn?.('TelegramMemory local index rebuild failed. Falling back to lexical ranking.', {
-        error: formatErrorMessage(error),
-        userId,
-        groupId,
-      });
+      this.logger?.warn?.(
+        'TelegramMemory local index rebuild failed. Falling back to lexical ranking.',
+        {
+          error: formatErrorMessage(error),
+          userId,
+          groupId,
+        },
+      );
       return current;
     }
   }
@@ -856,8 +952,8 @@ export class TelegramMemory {
     existingIndex?: StoredLocalIndex,
     knownFacts?: StoredMemoryFact[],
   ): Promise<StoredLocalIndex> {
-    const facts = knownFacts ?? await this.collectFactsForUser(groupId, userId, 3650, true);
-    const previous = existingIndex ?? await this.store.readLocalIndex(groupId, userId);
+    const facts = knownFacts ?? (await this.collectFactsForUser(groupId, userId, 3650, true));
+    const previous = existingIndex ?? (await this.store.readLocalIndex(groupId, userId));
     const reusable = new Map<string, StoredLocalIndexEntry>();
     for (const entry of previous.entries) {
       reusable.set(`${entry.factId}:${entry.updatedAt}:${previous.model}`, entry);
@@ -912,9 +1008,12 @@ export class TelegramMemory {
       const [embedding] = await this.embedTexts([query]);
       return embedding ?? null;
     } catch (error) {
-      this.logger?.warn?.('TelegramMemory query embedding failed. Falling back to lexical ranking.', {
-        error: formatErrorMessage(error),
-      });
+      this.logger?.warn?.(
+        'TelegramMemory query embedding failed. Falling back to lexical ranking.',
+        {
+          error: formatErrorMessage(error),
+        },
+      );
       return null;
     }
   }
@@ -937,6 +1036,49 @@ export class TelegramMemory {
         groupId,
       });
     }
+  }
+
+  private async collectProfileFacts(groupId: string, userId: string): Promise<StoredMemoryFact[]> {
+    if (!this.shareProfileAcrossGroups) {
+      const profile = await this.store.readProfile(groupId, userId);
+      return profile.facts;
+    }
+
+    const profiles = await this.store.listProfilesForUser(userId);
+    if (profiles.length === 0) {
+      const profile = await this.store.readProfile(groupId, userId);
+      return profile.facts;
+    }
+
+    const bySummary = new Map<string, StoredMemoryFact>();
+    const allFacts = profiles
+      .flatMap((profile) => profile.facts)
+      .sort(
+        (left, right) => new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime(),
+      );
+
+    for (const fact of allFacts) {
+      const key = fact.summary.trim().toLowerCase();
+      const existing = bySummary.get(key);
+      if (!existing) {
+        bySummary.set(key, fact);
+        continue;
+      }
+
+      const newer =
+        new Date(fact.updatedAt).getTime() > new Date(existing.updatedAt).getTime()
+          ? fact
+          : existing;
+      const older = newer === fact ? existing : fact;
+      bySummary.set(key, {
+        ...newer,
+        tags: normalizeTags([...newer.tags, ...older.tags]),
+        importance: Math.max(newer.importance, older.importance),
+        confidence: Math.max(newer.confidence, older.confidence),
+      });
+    }
+
+    return this.store.sortFactsByUpdatedAt(Array.from(bySummary.values()));
   }
 }
 
@@ -963,10 +1105,17 @@ export function validateTelegramMemoryConfig(
   const normalized = normalizeTelegramMemoryConfig(config);
   const issues: TelegramMemoryConfigValidationIssue[] = [];
 
-  if (!normalized.openai?.apiKey?.trim()) {
+  if (normalized.provider === 'anthropic') {
+    if (!normalized.anthropic?.apiKey?.trim()) {
+      issues.push({
+        field: 'anthropic.apiKey',
+        message: 'Anthropic API key is required when provider=anthropic.',
+      });
+    }
+  } else if (!normalized.openai?.apiKey?.trim()) {
     issues.push({
       field: 'apiKey',
-      message: 'OpenAI API key is required.',
+      message: 'OpenAI-compatible API key is required when provider=openai.',
     });
   }
 
@@ -989,7 +1138,8 @@ export function validateTelegramMemoryConfig(
 
   if (
     normalized.behavior?.maxProfileFacts !== undefined &&
-    (!Number.isFinite(normalized.behavior.maxProfileFacts) || normalized.behavior.maxProfileFacts <= 0)
+    (!Number.isFinite(normalized.behavior.maxProfileFacts) ||
+      normalized.behavior.maxProfileFacts <= 0)
   ) {
     issues.push({
       field: 'behavior.maxProfileFacts',
@@ -999,7 +1149,8 @@ export function validateTelegramMemoryConfig(
 
   if (
     normalized.behavior?.maxFactsPerMessage !== undefined &&
-    (!Number.isFinite(normalized.behavior.maxFactsPerMessage) || normalized.behavior.maxFactsPerMessage <= 0)
+    (!Number.isFinite(normalized.behavior.maxFactsPerMessage) ||
+      normalized.behavior.maxFactsPerMessage <= 0)
   ) {
     issues.push({
       field: 'behavior.maxFactsPerMessage',
@@ -1017,7 +1168,10 @@ export function assertValidTelegramMemoryConfig(config: TelegramMemoryConfig): v
   }
 
   throw new TelegramMemoryConfigError(
-    ['Invalid TelegramMemory configuration:', ...issues.map((issue) => `- ${issue.field}: ${issue.message}`)].join('\n'),
+    [
+      'Invalid TelegramMemory configuration:',
+      ...issues.map((issue) => `- ${issue.field}: ${issue.message}`),
+    ].join('\n'),
     issues,
   );
 }
@@ -1026,16 +1180,34 @@ export function telegramMemoryConfigFromEnv(
   options: TelegramMemoryFromEnvOptions = {},
 ): TelegramMemoryConfig {
   const env = options.env ?? process.env;
+  const openAiHeaders = parseOptionalJsonObject(env.OPENAI_HEADERS_JSON);
+  const providerHeaders = {
+    ...openAiHeaders,
+    ...(env.OPENROUTER_HTTP_REFERER ? { 'HTTP-Referer': env.OPENROUTER_HTTP_REFERER } : {}),
+    ...(env.OPENROUTER_APP_NAME ? { 'X-Title': env.OPENROUTER_APP_NAME } : {}),
+  };
   const config: TelegramMemoryConfig = {
+    provider: parseProvider(env.TELEGRAM_MEMORY_LLM_PROVIDER),
     apiKey: env.OPENAI_API_KEY ?? '',
     model: env.OPENAI_MODEL,
     baseURL: env.OPENAI_BASE_URL,
+    embeddingModel: env.OPENAI_EMBEDDING_MODEL,
+    headers: Object.keys(providerHeaders).length > 0 ? providerHeaders : undefined,
     dir: env.TELEGRAM_MEMORY_DIR || undefined,
     whatToRemember: env.TELEGRAM_MEMORY_POLICY || undefined,
+    anthropic: {
+      apiKey: env.ANTHROPIC_API_KEY ?? '',
+      model: env.ANTHROPIC_MODEL,
+      baseURL: env.ANTHROPIC_BASE_URL,
+      headers: parseOptionalJsonObject(env.ANTHROPIC_HEADERS_JSON),
+    },
     behavior: {
       recentDays: parseOptionalInteger(env.TELEGRAM_MEMORY_RECENT_DAYS),
       maxProfileFacts: parseOptionalInteger(env.TELEGRAM_MEMORY_MAX_PROFILE_FACTS),
       maxFactsPerMessage: parseOptionalInteger(env.TELEGRAM_MEMORY_MAX_FACTS_PER_MESSAGE),
+      shareProfileAcrossGroups: parseOptionalBoolean(
+        env.TELEGRAM_MEMORY_SHARE_PROFILE_ACROSS_GROUPS,
+      ),
     },
   };
 
@@ -1057,25 +1229,94 @@ function parseOptionalInteger(value?: string): number | undefined {
   return Number.isNaN(parsed) ? undefined : parsed;
 }
 
+function parseProvider(value?: string): 'openai' | 'anthropic' | undefined {
+  if (!value?.trim()) {
+    return undefined;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'openai') {
+    return 'openai';
+  }
+  if (normalized === 'anthropic') {
+    return 'anthropic';
+  }
+  return undefined;
+}
+
+function parseOptionalBoolean(value?: string): boolean | undefined {
+  if (!value?.trim()) {
+    return undefined;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) {
+    return true;
+  }
+  if (['0', 'false', 'no', 'off'].includes(normalized)) {
+    return false;
+  }
+  return undefined;
+}
+
+function parseOptionalJsonObject(value?: string): Record<string, string> | undefined {
+  if (!value?.trim()) {
+    return undefined;
+  }
+
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    const entries = Object.entries(parsed)
+      .filter(([, entryValue]) => typeof entryValue === 'string')
+      .map(([key, entryValue]) => [key, entryValue as string]);
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function normalizeTelegramMemoryConfig(config: TelegramMemoryConfig): TelegramMemoryConfig {
+  const provider = config.provider ?? (config.anthropic?.apiKey ? 'anthropic' : 'openai');
   const apiKey = config.apiKey ?? config.openai?.apiKey ?? '';
   const model = config.model ?? config.openai?.model;
   const baseURL = config.baseURL ?? config.openai?.baseURL;
+  const embeddingModel = config.embeddingModel ?? config.openai?.embeddingModel;
+  const headers = config.headers ?? config.openai?.headers;
   const dir = config.dir ?? config.storage?.rootDir;
+  const shareProfileAcrossGroups = config.behavior?.shareProfileAcrossGroups;
+  const anthropicApiKey = config.anthropic?.apiKey ?? '';
+  const anthropicModel = config.anthropic?.model;
+  const anthropicBaseURL = config.anthropic?.baseURL;
+  const anthropicHeaders = config.anthropic?.headers;
 
   return {
     ...config,
+    provider,
     apiKey,
     model,
     baseURL,
+    embeddingModel,
+    headers,
     dir,
     openai: {
       apiKey,
       model,
       baseURL,
+      embeddingModel,
+      headers,
+    },
+    anthropic: {
+      apiKey: anthropicApiKey,
+      model: anthropicModel,
+      baseURL: anthropicBaseURL,
+      headers: anthropicHeaders,
     },
     storage: {
       rootDir: dir,
+    },
+    behavior: {
+      ...config.behavior,
+      shareProfileAcrossGroups,
     },
   };
 }

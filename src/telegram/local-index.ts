@@ -27,15 +27,64 @@ export interface StoredLocalIndex {
 }
 
 const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
+const DEFAULT_LOCAL_DIMENSIONS = 64;
+
+function embedTextLocally(text: string, dimensions: number): number[] {
+  const vector = new Array<number>(dimensions).fill(0);
+  const tokens = text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .map((token) => token.trim())
+    .filter((token) => token.length > 1);
+
+  if (tokens.length === 0) {
+    return vector;
+  }
+
+  for (const token of tokens) {
+    let hash = 0;
+    for (let index = 0; index < token.length; index += 1) {
+      hash = (hash * 31 + token.charCodeAt(index)) >>> 0;
+    }
+    vector[hash % dimensions] += 1;
+  }
+
+  const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+  if (norm === 0) {
+    return vector;
+  }
+
+  return vector.map((value) => value / norm);
+}
+
+export class LocalEmbeddingProvider implements TelegramEmbeddingProvider {
+  readonly model: string;
+  private readonly dimensions: number;
+
+  constructor(config: { dimensions?: number; model?: string } = {}) {
+    this.dimensions = config.dimensions ?? DEFAULT_LOCAL_DIMENSIONS;
+    this.model = config.model ?? `local-hash-${this.dimensions}`;
+  }
+
+  async embed(texts: string[]): Promise<number[][]> {
+    return texts.map((text) => embedTextLocally(text, this.dimensions));
+  }
+}
 
 export class OpenAIEmbeddingProvider implements TelegramEmbeddingProvider {
   readonly model: string;
   private readonly client: OpenAI;
 
-  constructor(config: { apiKey: string; baseURL?: string; model?: string }) {
+  constructor(config: {
+    apiKey: string;
+    baseURL?: string;
+    model?: string;
+    headers?: Record<string, string>;
+  }) {
     this.client = new OpenAI({
       apiKey: config.apiKey,
       baseURL: config.baseURL,
+      defaultHeaders: config.headers,
     });
     this.model = config.model?.trim() || DEFAULT_EMBEDDING_MODEL;
   }
@@ -57,7 +106,9 @@ export class OpenAIEmbeddingProvider implements TelegramEmbeddingProvider {
   }
 }
 
-export function buildEmbeddingInput(fact: Pick<StoredMemoryFact, 'summary' | 'content' | 'category' | 'tags'>): string {
+export function buildEmbeddingInput(
+  fact: Pick<StoredMemoryFact, 'summary' | 'content' | 'category' | 'tags'>,
+): string {
   return [
     fact.summary.trim(),
     fact.content.trim(),
@@ -119,7 +170,8 @@ export function scoreIndexedEntry(params: {
     .toLowerCase();
 
   const lexicalMatches = params.queryTokens.filter((token) => haystack.includes(token)).length;
-  const lexicalScore = params.queryTokens.length === 0 ? 0 : lexicalMatches / params.queryTokens.length;
+  const lexicalScore =
+    params.queryTokens.length === 0 ? 0 : lexicalMatches / params.queryTokens.length;
   const exactPhraseBoost = haystack.includes(params.query.trim().toLowerCase()) ? 0.12 : 0;
   const embeddingScore = params.queryEmbedding
     ? Math.max(0, cosineSimilarity(params.queryEmbedding, params.entry.embedding))
@@ -140,5 +192,7 @@ export function scoreIndexedEntry(params: {
     );
   }
 
-  return lexicalScore * 0.55 + params.entry.importance * 0.25 + recencyScore * 0.2 + exactPhraseBoost;
+  return (
+    lexicalScore * 0.55 + params.entry.importance * 0.25 + recencyScore * 0.2 + exactPhraseBoost
+  );
 }

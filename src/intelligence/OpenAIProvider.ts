@@ -7,6 +7,7 @@ export interface OpenAIProviderConfig {
   apiKey?: string;
   model?: string;
   baseURL?: string;
+  headers?: Record<string, string>;
   logger?: MemoryLogger;
 }
 
@@ -19,6 +20,7 @@ export class OpenAIProvider implements LLMProvider {
     this.client = new OpenAI({
       apiKey: config.apiKey || process.env.OPENAI_API_KEY,
       baseURL: config.baseURL,
+      defaultHeaders: config.headers,
     });
     this.defaultModel = config.model || 'gpt-4o-mini';
     this.logger = config.logger;
@@ -35,7 +37,8 @@ export class OpenAIProvider implements LLMProvider {
         messages: [
           {
             role: 'system',
-            content: 'You are a fact extraction system. Extract structured facts from user messages and return valid JSON.',
+            content:
+              'You are a fact extraction system. Extract structured facts from user messages and return valid JSON.',
           },
           {
             role: 'user',
@@ -44,9 +47,8 @@ export class OpenAIProvider implements LLMProvider {
         ],
         temperature,
         max_tokens: maxTokens,
-        response_format: options.responseFormat === 'json_object'
-          ? { type: 'json_object' }
-          : { type: 'text' },
+        response_format:
+          options.responseFormat === 'json_object' ? { type: 'json_object' } : { type: 'text' },
       });
 
       return completion.choices[0]?.message?.content || '{}';
@@ -55,7 +57,9 @@ export class OpenAIProvider implements LLMProvider {
         error: formatLoggerError(error),
         model,
       });
-      throw new Error(`OpenAI generation failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      throw new Error(
+        `OpenAI generation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
     }
   }
 }

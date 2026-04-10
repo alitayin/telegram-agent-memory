@@ -10,6 +10,8 @@ Default behavior:
 - Write long-term member state into `PROFILE.md`
 - Write recent events into `memory/YYYY-MM-DD.md`
 - Build reply context from stable profile memory plus automatically recalled recent memory
+- Share stable profile memory across groups for the same `userId` by default
+- Keep daily memory scoped to the current group
 
 ## Do I Need an External Database?
 
@@ -19,9 +21,20 @@ The default product path does not depend on any external database.
 
 You only need:
 
-- `OPENAI_API_KEY`
+- one supported LLM provider API key
 - a local writable directory
 - optional `whatToRemember`
+
+## When Should I Not Use This Package?
+
+This package is not a good fit if you need:
+
+- a generic memory platform across many channels
+- a centralized shared memory service for high-concurrency workloads
+- an external vector database as the default architecture
+- graph-database-driven entity memory as part of the supported product path
+
+It is intentionally optimized for a Telegram-specific, file-first setup.
 
 ## Where Are Memory Files Stored?
 
@@ -62,6 +75,29 @@ Recommended mapping:
 - `groupId = String(ctx.chat.id)`
 
 Use the same mapping for both writes and recalls.
+
+## Why Is `groupId` Still Required If Profile Memory Is Shared?
+
+Because the library treats two kinds of memory differently:
+
+- stable profile memory is shared across groups by default
+- recent daily memory remains group-specific
+
+That means the bot can remember who someone is across groups without mixing one group's recent situation into another group's context.
+
+If you really want fully group-isolated profiles, set `TELEGRAM_MEMORY_SHARE_PROFILE_ACROSS_GROUPS=false`.
+
+## Does It Support OpenRouter or Claude?
+
+Built in:
+
+- OpenAI directly
+- OpenAI-compatible APIs through `OPENAI_BASE_URL`
+- OpenRouter-style usage, including optional `HTTP-Referer` and `X-Title` headers
+- direct Anthropic Claude API usage through `TELEGRAM_MEMORY_LLM_PROVIDER=anthropic`
+
+Embeddings are local by default.
+If you want remote embeddings from an OpenAI-compatible provider, set `OPENAI_EMBEDDING_MODEL`.
 
 ## What Is the Difference Between `preflight()` and `checkHealth()`?
 
