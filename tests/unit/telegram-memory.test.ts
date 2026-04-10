@@ -153,14 +153,7 @@ describe('TelegramMemory', () => {
     expect(result.skipped).toBe(false);
     expect(result.summary.added).toBeGreaterThan(0);
 
-    const profilePath = path.join(
-      rootDir,
-      'groups',
-      'tg_group_1',
-      'members',
-      'tg_user_1',
-      'PROFILE.md',
-    );
+    const profilePath = path.join(rootDir, 'users', 'tg_user_1', 'PROFILE.md');
     const profileContent = await fs.readFile(profilePath, 'utf8');
 
     expect(profileContent).toContain('Member Profile');
@@ -225,14 +218,7 @@ describe('TelegramMemory', () => {
       groupId: 'tg_group_merge',
     });
 
-    const profilePath = path.join(
-      rootDir,
-      'groups',
-      'tg_group_merge',
-      'members',
-      'tg_user_merge',
-      'PROFILE.json',
-    );
+    const profilePath = path.join(rootDir, 'users', 'tg_user_merge', 'PROFILE.json');
     const profile = JSON.parse(await fs.readFile(profilePath, 'utf8')) as {
       facts: Array<{ summary: string }>;
     };
@@ -343,6 +329,14 @@ describe('TelegramMemory', () => {
       groupId: 'group_beta',
     });
 
+    const sharedProfilePath = path.join(rootDir, 'users', 'tg_shared_profile', 'PROFILE.json');
+    const sharedProfile = JSON.parse(await fs.readFile(sharedProfilePath, 'utf8')) as {
+      scope: string;
+      facts: Array<{ summary: string; path: string }>;
+    };
+    expect(sharedProfile.scope).toBe('user');
+    expect(sharedProfile.facts[0]?.path).toBe('users/tg_shared_profile/PROFILE.md');
+
     const betaContext = await telegramMemory.context('How should I reply to this user?', {
       userId: 'tg_shared_profile',
       groupId: 'group_beta',
@@ -356,6 +350,112 @@ describe('TelegramMemory', () => {
     });
     expect(betaWorkContext.text).toContain('Prefers concise answers');
     expect(betaWorkContext.text).toContain('payment webhook');
+  });
+
+  it('should update user-scoped profile facts across groups', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    const result = await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_shared_update',
+      groupId: 'group_alpha',
+    });
+    const profileId = result.profileFacts[0]?.id;
+    expect(profileId).toBeTruthy();
+
+    await telegramMemory.updateMemory(profileId!, {
+      summary: 'Prefers very concise answers',
+      content: 'The member prefers very concise answers.',
+    });
+
+    const betaContext = await telegramMemory.context('How should I reply?', {
+      userId: 'tg_shared_update',
+      groupId: 'group_beta',
+    });
+    expect(betaContext.text).toContain('Prefers very concise answers');
+  });
+
+  it('should migrate older group-scoped profile facts into shared profile storage', async () => {
+    const rootDir = await makeTempDir();
+    const userId = 'tg_legacy_shared';
+    const legacyIso = '2026-04-10T00:00:00.000Z';
+    const legacyProfilePath = path.join(
+      rootDir,
+      'groups',
+      'legacy_alpha',
+      'members',
+      userId,
+      'PROFILE.json',
+    );
+    await fs.mkdir(path.dirname(legacyProfilePath), { recursive: true });
+    await fs.writeFile(
+      legacyProfilePath,
+      `${JSON.stringify(
+        {
+          actor: { userId, groupId: 'legacy_alpha' },
+          updatedAt: legacyIso,
+          facts: [
+            {
+              id: 'legacy-profile-fact',
+              kind: 'profile',
+              scope: 'user',
+              userId,
+              groupId: 'legacy_alpha',
+              content: 'The member prefers concise answers.',
+              summary: 'Prefers concise answers',
+              category: 'personal',
+              tags: ['concise'],
+              importance: 0.9,
+              confidence: 0.95,
+              sourceText: 'I prefer concise answers.',
+              createdAt: legacyIso,
+              updatedAt: legacyIso,
+              path: `groups/legacy_alpha/members/${userId}/PROFILE.md`,
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    await telegramMemory.remember('Today I am debugging the payment webhook.', {
+      userId,
+      groupId: 'legacy_beta',
+    });
+
+    const betaContext = await telegramMemory.context('How should I reply?', {
+      userId,
+      groupId: 'legacy_beta',
+    });
+    expect(betaContext.text).toContain('Prefers concise answers');
+
+    const sharedProfilePath = path.join(rootDir, 'users', userId, 'PROFILE.json');
+    const sharedProfile = JSON.parse(await fs.readFile(sharedProfilePath, 'utf8')) as {
+      facts: Array<{ path: string }>;
+    };
+    expect(sharedProfile.facts[0]?.path).toBe(`users/${userId}/PROFILE.md`);
   });
 
   it('should allow disabling cross-group profile sharing', async () => {

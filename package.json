@@ -1,6 +1,6 @@
 {
   "name": "telegram-agent-memory",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "File-first long-term memory for Telegram bots and group members",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

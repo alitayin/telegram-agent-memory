@@ -49,14 +49,18 @@ You can also set it with `dir` or the `TELEGRAM_MEMORY_DIR` environment variable
 ## What Does the Directory Structure Look Like?
 
 ```text
-groups/<groupId>/members/<userId>/
+users/<userId>/
   PROFILE.md
   PROFILE.json
+
+groups/<groupId>/members/<userId>/
   INDEX.json
   memory/
     YYYY-MM-DD.md
     YYYY-MM-DD.json
 ```
+
+The `users/<userId>/PROFILE.*` files are shared stable profile memory. Daily memory under `groups/<groupId>/members/<userId>/memory/` stays group-specific.
 
 ## Why Do Both `.md` and `.json` Exist?
 

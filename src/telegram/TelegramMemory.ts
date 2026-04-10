@@ -343,20 +343,25 @@ export class TelegramMemory {
     const isoNow = now.toISOString();
     const dateKey = formatDateKey(now);
 
-    const profile = await this.store.readProfile(actor.groupId, actor.userId);
+    const profile = await this.readWritableProfile(actor);
     const effectiveProfileFacts = await this.collectProfileFacts(actor.groupId, actor.userId);
-    profile.actor.username = actor.username ?? profile.actor.username;
+    const baseProfile: StoredProfile = {
+      ...profile,
+      facts: this.shareProfileAcrossGroups ? effectiveProfileFacts : profile.facts,
+    };
+    baseProfile.actor.username = actor.username ?? baseProfile.actor.username;
+    baseProfile.actor.groupId = actor.groupId;
     const mergedProfile = this.mergeProfileFacts(
-      profile,
+      baseProfile,
       effectiveProfileFacts,
       profileFacts,
       actor,
       message,
       isoNow,
     );
-    profile.facts = mergedProfile.nextFacts;
-    profile.updatedAt = isoNow;
-    await this.store.writeProfile(profile);
+    baseProfile.facts = mergedProfile.nextFacts;
+    baseProfile.updatedAt = isoNow;
+    await this.writeWritableProfile(baseProfile);
 
     const daily = await this.store.readDailyLog(actor.groupId, actor.userId, dateKey);
     daily.actor.username = actor.username ?? daily.actor.username;
@@ -544,7 +549,7 @@ export class TelegramMemory {
     };
 
     if (existing.kind === 'profile' && existing.userId) {
-      const profile = await this.store.readProfile(existing.groupId, existing.userId);
+      const profile = await this.readProfileForFact(existing);
       const index = profile.facts.findIndex((fact) => fact.id === memoryId);
       if (index === -1) {
         return null;
@@ -559,7 +564,7 @@ export class TelegramMemory {
       };
       profile.facts[index] = updated;
       profile.updatedAt = updated.updatedAt;
-      await this.store.writeProfile(profile);
+      await this.writeProfileForFact(profile, existing);
       await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
       return updated;
     }
@@ -596,14 +601,14 @@ export class TelegramMemory {
     }
 
     if (existing.kind === 'profile') {
-      const profile = await this.store.readProfile(existing.groupId, existing.userId);
+      const profile = await this.readProfileForFact(existing);
       const nextFacts = profile.facts.filter((fact) => fact.id !== memoryId);
       if (nextFacts.length === profile.facts.length) {
         return false;
       }
       profile.facts = nextFacts;
       profile.updatedAt = this.now().toISOString();
-      await this.store.writeProfile(profile);
+      await this.writeProfileForFact(profile, existing);
       await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
       return true;
     }
@@ -777,9 +782,7 @@ export class TelegramMemory {
         sourceText,
         nowIso,
         kind: 'profile',
-        path: this.store.toRelativePath(
-          path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'PROFILE.md'),
-        ),
+        path: this.profileMarkdownPathForActor(actor),
       });
       const existingInCurrentGroup = bySummary.get(key);
       const existingEffective = effectiveBySummary.get(key);
@@ -1044,11 +1047,8 @@ export class TelegramMemory {
       return profile.facts;
     }
 
-    const profiles = await this.store.listProfilesForUser(userId);
-    if (profiles.length === 0) {
-      const profile = await this.store.readProfile(groupId, userId);
-      return profile.facts;
-    }
+    const sharedProfile = await this.store.readSharedProfile(userId, groupId);
+    const profiles = [sharedProfile, ...(await this.store.listGroupProfilesForUser(userId))];
 
     const bySummary = new Map<string, StoredMemoryFact>();
     const allFacts = profiles
@@ -1079,6 +1079,51 @@ export class TelegramMemory {
     }
 
     return this.store.sortFactsByUpdatedAt(Array.from(bySummary.values()));
+  }
+
+  private async readWritableProfile(actor: TelegramActor): Promise<StoredProfile> {
+    return this.shareProfileAcrossGroups
+      ? this.store.readSharedProfile(actor.userId, actor.groupId)
+      : this.store.readProfile(actor.groupId, actor.userId);
+  }
+
+  private async writeWritableProfile(profile: StoredProfile): Promise<void> {
+    if (this.shareProfileAcrossGroups) {
+      await this.store.writeSharedProfile(profile);
+      return;
+    }
+
+    await this.store.writeProfile(profile);
+  }
+
+  private async readProfileForFact(fact: StoredMemoryFact): Promise<StoredProfile> {
+    if (!fact.userId) {
+      throw new Error('Cannot read a profile fact without userId.');
+    }
+
+    return this.isSharedProfilePath(fact.path)
+      ? this.store.readSharedProfile(fact.userId, fact.groupId)
+      : this.store.readProfile(fact.groupId, fact.userId);
+  }
+
+  private async writeProfileForFact(profile: StoredProfile, fact: StoredMemoryFact): Promise<void> {
+    if (this.isSharedProfilePath(fact.path)) {
+      await this.store.writeSharedProfile(profile);
+      return;
+    }
+
+    await this.store.writeProfile(profile);
+  }
+
+  private isSharedProfilePath(relativePath: string): boolean {
+    return relativePath.split('/')[0] === 'users';
+  }
+
+  private profileMarkdownPathForActor(actor: TelegramActor): string {
+    const absolutePath = this.shareProfileAcrossGroups
+      ? path.join(this.rootDir, 'users', actor.userId, 'PROFILE.md')
+      : path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'PROFILE.md');
+    return this.store.toRelativePath(absolutePath);
   }
 }
 

@@ -18,19 +18,23 @@ Files are the source of truth:
 
 ```text
 .telegram-agent-memory/
+  users/
+    <userId>/
+      PROFILE.md
+      PROFILE.json
   groups/
     <groupId>/
       members/
         <userId>/
-          PROFILE.md
-          PROFILE.json
           INDEX.json
           memory/
             YYYY-MM-DD.md
             YYYY-MM-DD.json
 ```
 
-`INDEX.json` stores the local semantic index used to rank daily memory during `context()`. It is internal implementation detail, not a public storage abstraction.
+`users/<userId>/PROFILE.*` stores stable cross-group profile memory. Daily memory remains under the group/member path so recent group context does not bleed across chats.
+
+`INDEX.json` stores the local semantic index used to rank relevant memory during `context()`. It is internal implementation detail, not a public storage abstraction.
 
 ## Supported Surface
 

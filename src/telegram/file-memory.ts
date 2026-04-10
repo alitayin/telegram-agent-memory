@@ -21,6 +21,7 @@ export interface StoredMemoryFact {
 }
 
 export interface StoredProfile {
+  scope?: 'user' | 'group';
   actor: {
     userId: string;
     groupId: string;
@@ -71,6 +72,7 @@ function renderProfileMarkdown(profile: StoredProfile): string {
   const lines: string[] = [
     '# Member Profile',
     '',
+    `- scope: ${profile.scope ?? 'group'}`,
     `- userId: ${profile.actor.userId}`,
     `- groupId: ${profile.actor.groupId}`,
   ];
@@ -161,12 +163,24 @@ export class TelegramFileMemoryStore {
     return path.join(this.rootDir, 'groups', groupId, 'members', userId);
   }
 
+  private userDir(userId: string): string {
+    return path.join(this.rootDir, 'users', userId);
+  }
+
   private profileJsonPath(groupId: string, userId: string): string {
     return path.join(this.memberDir(groupId, userId), 'PROFILE.json');
   }
 
   private profileMarkdownPath(groupId: string, userId: string): string {
     return path.join(this.memberDir(groupId, userId), 'PROFILE.md');
+  }
+
+  private sharedProfileJsonPath(userId: string): string {
+    return path.join(this.userDir(userId), 'PROFILE.json');
+  }
+
+  private sharedProfileMarkdownPath(userId: string): string {
+    return path.join(this.userDir(userId), 'PROFILE.md');
   }
 
   private dailyJsonPath(groupId: string, userId: string, dateKey: string): string {
@@ -183,13 +197,23 @@ export class TelegramFileMemoryStore {
 
   async readProfile(groupId: string, userId: string): Promise<StoredProfile> {
     return readJsonFile<StoredProfile>(this.profileJsonPath(groupId, userId), {
+      scope: 'group',
       actor: { userId, groupId },
       updatedAt: new Date(0).toISOString(),
       facts: [],
     });
   }
 
-  async listProfilesForUser(userId: string): Promise<StoredProfile[]> {
+  async readSharedProfile(userId: string, groupId: string): Promise<StoredProfile> {
+    return readJsonFile<StoredProfile>(this.sharedProfileJsonPath(userId), {
+      scope: 'user',
+      actor: { userId, groupId },
+      updatedAt: new Date(0).toISOString(),
+      facts: [],
+    });
+  }
+
+  async listGroupProfilesForUser(userId: string): Promise<StoredProfile[]> {
     const groupsDir = path.join(this.rootDir, 'groups');
     try {
       const entries = await fs.readdir(groupsDir, { withFileTypes: true, encoding: 'utf8' });
@@ -224,12 +248,35 @@ export class TelegramFileMemoryStore {
   }
 
   async writeProfile(profile: StoredProfile): Promise<void> {
+    const nextProfile: StoredProfile = {
+      ...profile,
+      scope: 'group',
+    };
     const filePath = this.profileJsonPath(profile.actor.groupId, profile.actor.userId);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, `${JSON.stringify(profile, null, 2)}\n`, 'utf8');
+    await fs.writeFile(filePath, `${JSON.stringify(nextProfile, null, 2)}\n`, 'utf8');
     await writeTextFile(
       this.profileMarkdownPath(profile.actor.groupId, profile.actor.userId),
-      renderProfileMarkdown(profile),
+      renderProfileMarkdown(nextProfile),
+    );
+  }
+
+  async writeSharedProfile(profile: StoredProfile): Promise<void> {
+    const sharedPath = this.toRelativePath(this.sharedProfileMarkdownPath(profile.actor.userId));
+    const nextProfile: StoredProfile = {
+      ...profile,
+      scope: 'user',
+      facts: profile.facts.map((fact) => ({
+        ...fact,
+        path: sharedPath,
+      })),
+    };
+    const filePath = this.sharedProfileJsonPath(profile.actor.userId);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, `${JSON.stringify(nextProfile, null, 2)}\n`, 'utf8');
+    await writeTextFile(
+      this.sharedProfileMarkdownPath(profile.actor.userId),
+      renderProfileMarkdown(nextProfile),
     );
   }
 
@@ -301,7 +348,6 @@ export class TelegramFileMemoryStore {
   }
 
   async getFactById(memoryId: string): Promise<StoredMemoryFact | null> {
-    const groupsDir = path.join(this.rootDir, 'groups');
     const search = async (dir: string): Promise<StoredMemoryFact | null> => {
       try {
         const entries = await fs.readdir(dir, { withFileTypes: true, encoding: 'utf8' });
@@ -339,7 +385,17 @@ export class TelegramFileMemoryStore {
       return null;
     };
 
-    return search(groupsDir);
+    for (const searchRoot of [
+      path.join(this.rootDir, 'users'),
+      path.join(this.rootDir, 'groups'),
+    ]) {
+      const fact = await search(searchRoot);
+      if (fact) {
+        return fact;
+      }
+    }
+
+    return null;
   }
 
   async getUserStats(

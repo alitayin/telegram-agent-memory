@@ -55,17 +55,21 @@ By default, this creates files like:
 
 ```text
 .telegram-agent-memory/
+  users/
+    tg_user_123/
+      PROFILE.md
+      PROFILE.json
   groups/
     tg_group_456/
       members/
         tg_user_123/
-          PROFILE.md
-          PROFILE.json
           INDEX.json
           memory/
             2026-04-10.md
             2026-04-10.json
 ```
+
+`users/<userId>/PROFILE.*` is the stable cross-group member profile. `groups/<groupId>/members/<userId>/memory/*` is recent group-specific memory.
 
 `INDEX.json` is an internal local embedding index used for automatic recall. It is managed by the library and does not require any external database.
 
