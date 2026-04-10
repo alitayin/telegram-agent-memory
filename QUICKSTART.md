@@ -1,46 +1,28 @@
 # Quick Start
 
-这是推荐的默认产品路径。
+The default setup only needs:
 
-你只需要做三件事：
+- `OPENAI_API_KEY`
+- a local writable directory
 
-1. 初始化 `memory`
-2. 收到消息时写入记忆
-3. 回复前构建长期记忆上下文
-
-## 1. 安装
+## 1. Install
 
 ```bash
-npm install telegram-agent-memory better-sqlite3 @qdrant/js-client-rest openai
+npm install telegram-agent-memory openai
 ```
 
-## 2. 配置环境变量
-
-最少需要：
+## 2. Configure Environment Variables
 
 ```bash
 OPENAI_API_KEY=sk-...
-QDRANT_URL=http://localhost:6333
-```
-
-常用可选项：
-
-```bash
 OPENAI_MODEL=gpt-4o-mini
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-QDRANT_API_KEY=
-TELEGRAM_MEMORY_SQLITE_PATH=./data/telegram-memory.db
+TELEGRAM_MEMORY_DIR=./data/telegram-memory
+TELEGRAM_MEMORY_POLICY=Remember user preferences and important status changes. Ignore filler chat.
 ```
 
-如果你需要图增强，再配置：
+If `TELEGRAM_MEMORY_DIR` is not set, files are written to `.telegram-agent-memory/` in the current working directory.
 
-```bash
-NEO4J_URI=neo4j://localhost:7687
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=secret
-```
-
-## 3. 初始化
+## 3. Initialize
 
 ```ts
 import { createTelegramMemoryFromEnv } from 'telegram-agent-memory';
@@ -49,35 +31,24 @@ const memory = await createTelegramMemoryFromEnv(
   {},
   {
     logger: console,
-  }
+  },
 );
 ```
 
-## 4. 启动前检查
+## 4. Store Memory When a Message Arrives
 
 ```ts
-const preflight = await memory.preflight();
-
-if (!preflight.ok) {
-  console.dir(preflight, { depth: null });
-  throw new Error('Telegram memory preflight failed');
-}
-```
-
-## 5. 用户发消息时写入记忆
-
-```ts
-await memory.rememberTelegramMessage('我喜欢喝咖啡', {
+await memory.remember('I like coffee.', {
   userId: 'tg_user_123',
   groupId: 'tg_group_456',
   username: 'alice',
 });
 ```
 
-## 6. 回复前构建上下文
+## 5. Build Context Before Replying
 
 ```ts
-const context = await memory.buildPromptContext('这个用户喜欢什么饮料？', {
+const context = await memory.context('What drinks does this user like?', {
   userId: 'tg_user_123',
   groupId: 'tg_group_456',
   limit: 5,
@@ -86,19 +57,13 @@ const context = await memory.buildPromptContext('这个用户喜欢什么饮料�
 console.log(context.text);
 ```
 
-## 7. Telegram actor 映射
+`context()` is the main read API. It always includes stable profile memory and automatically adds relevant recent memory when needed.
 
-推荐固定成这一套：
+## 6. Telegram Actor Mapping
 
 - `userId = String(ctx.from.id)`
 - `groupId = String(ctx.chat.id)`
 
-写入和召回必须保持一致。
+Use the same mapping for both writes and recalls.
 
-## 8. 推荐继续看
-
-- [README.md](./README.md)
-- [Production Checklist](./docs/PRODUCTION_CHECKLIST.md)
-- [FAQ](./docs/FAQ.md)
-- [Troubleshooting](./docs/TROUBLESHOOTING.md)
-- [Telegram Bot Example](./examples/telegram-bot-product.ts)
+For the full product overview, see [README.md](./README.md).

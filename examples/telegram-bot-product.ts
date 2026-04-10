@@ -1,19 +1,3 @@
-/**
- * Telegram bot example using the product-facing API.
- *
- * Required env:
- * - TELEGRAM_BOT_TOKEN
- * - OPENAI_API_KEY
- * - QDRANT_URL
- *
- * Optional env:
- * - OPENAI_MODEL
- * - OPENAI_EMBEDDING_MODEL
- * - QDRANT_API_KEY
- * - TELEGRAM_MEMORY_SQLITE_PATH
- * - NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD
- */
-
 import { Bot, Context } from 'grammy';
 import OpenAI from 'openai';
 import { createTelegramMemoryFromEnv } from '../src';
@@ -23,27 +7,6 @@ const OPENAI_CHAT_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
 
 if (!TELEGRAM_BOT_TOKEN) {
   throw new Error('TELEGRAM_BOT_TOKEN is required');
-}
-
-async function createBotMemory() {
-  const memory = await createTelegramMemoryFromEnv(
-    {},
-    {
-      logger: console,
-    }
-  );
-
-  const preflight = await memory.preflight();
-  if (!preflight.ok) {
-    throw new Error(
-      `TelegramMemory preflight failed: ${preflight.checks
-        .filter((check) => !check.ok && check.fatal)
-        .map((check) => `${check.name}: ${check.message}`)
-        .join('; ')}`
-    );
-  }
-
-  return memory;
 }
 
 function getTelegramActor(ctx: Context) {
@@ -58,7 +21,23 @@ function getTelegramActor(ctx: Context) {
 }
 
 async function main() {
-  const memory = await createBotMemory();
+  const memory = await createTelegramMemoryFromEnv(
+    {},
+    {
+      logger: console,
+    },
+  );
+
+  const preflight = await memory.preflight();
+  if (!preflight.ok) {
+    throw new Error(
+      `TelegramMemory preflight failed: ${preflight.checks
+        .filter((check) => !check.ok && check.fatal)
+        .map((check) => `${check.name}: ${check.message}`)
+        .join('; ')}`,
+    );
+  }
+
   const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
   const bot = new Bot(TELEGRAM_BOT_TOKEN);
 
@@ -70,9 +49,9 @@ async function main() {
 
     const actor = getTelegramActor(ctx);
 
-    await memory.rememberTelegramMessage(messageText, actor);
+    await memory.remember(messageText, actor);
 
-    const { text: memoryContext } = await memory.buildPromptContext(messageText, {
+    const { text: memoryContext } = await memory.context(messageText, {
       userId: actor.userId,
       groupId: actor.groupId,
       limit: 5,
@@ -86,7 +65,7 @@ async function main() {
           role: 'system',
           content: [
             'You are a Telegram group assistant.',
-            'Use the long-term memory context when it helps.',
+            'Use the member memory context when it helps.',
             'Do not invent facts that are not in memory or the current message.',
             '',
             memoryContext,
@@ -99,14 +78,14 @@ async function main() {
       ],
     });
 
-    const response = completion.choices[0]?.message?.content || '我暂时没有合适的回复。';
+    const response = completion.choices[0]?.message?.content || 'I do not have a good reply yet.';
     await ctx.reply(response);
   });
 
   bot.command('memory_search', async (ctx) => {
     const query = ctx.match?.trim();
     if (!query) {
-      await ctx.reply('用法: /memory_search 关键词');
+      await ctx.reply('Usage: /memory_search <keywords>');
       return;
     }
 
@@ -119,19 +98,16 @@ async function main() {
 
     await ctx.reply(
       results.length === 0
-        ? '没有找到相关长期记忆。'
-        : results.map((result, index) => `${index + 1}. ${result.memory.content}`).join('\n')
+        ? 'No relevant long-term memory found.'
+        : results.map((result, index) => `${index + 1}. ${result.content}`).join('\n'),
     );
   });
 
   bot.command('memory_stats', async (ctx) => {
     const actor = getTelegramActor(ctx);
-    const stats = await memory.getUserMemoryStats(actor.userId);
+    const stats = await memory.getUserMemoryStats(actor.userId, actor.groupId);
     await ctx.reply(JSON.stringify(stats, null, 2));
   });
-
-  process.once('SIGINT', () => memory.rawManager.destroy());
-  process.once('SIGTERM', () => memory.rawManager.destroy());
 
   await bot.start();
 }

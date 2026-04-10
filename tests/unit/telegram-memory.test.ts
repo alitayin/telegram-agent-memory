@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   assertValidTelegramMemoryConfig,
   createTelegramMemory,
@@ -7,158 +10,465 @@ import {
   telegramMemoryConfigFromEnv,
   validateTelegramMemoryConfig,
 } from '../../src/telegram/TelegramMemory';
-import { IntelligentMemoryManager } from '../../src/intelligence/IntelligentMemoryManager';
-import { createIntelligentMemoryTestDeps } from '../helpers/intelligent-memory-test-utils';
-import type { LLMProvider } from '../../src/intelligence/types';
+import {
+  MockLLMProvider,
+  MockTelegramEmbeddingProvider,
+} from '../helpers/intelligent-memory-test-utils';
+import { TelegramEmbeddingProvider } from '../../src/telegram/local-index';
+
+async function makeTempDir(): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), 'telegram-memory-'));
+}
+
+function makeDeps() {
+  return {
+    llm: new MockLLMProvider(),
+    embedder: new MockTelegramEmbeddingProvider(),
+  };
+}
+
+class ScenarioLLMProvider extends MockLLMProvider {
+  async generate(prompt: string): Promise<string> {
+    const message = prompt.match(/message:\s*"([\s\S]*?)"/)?.[1]?.trim() ?? '';
+    const lower = message.toLowerCase();
+
+    if (lower.includes('concise')) {
+      return JSON.stringify({
+        should_store: true,
+        profile_facts: [{
+          kind: 'profile',
+          summary: 'Prefers concise answers',
+          content: 'The member prefers concise answers.',
+          category: 'personal',
+          tags: ['style', 'concise'],
+          importance: 0.9,
+          confidence: 0.95,
+        }],
+        daily_facts: [],
+      });
+    }
+
+    if (lower.includes('today') || lower.includes('tomorrow') || lower.includes('webhook')) {
+      return JSON.stringify({
+        should_store: true,
+        profile_facts: [],
+        daily_facts: [{
+          kind: 'daily',
+          summary: 'Debugging the payment webhook',
+          content: 'Today the member is debugging the payment webhook.',
+          category: 'work',
+          tags: ['payment', 'webhook', 'debugging'],
+          importance: 0.82,
+          confidence: 0.93,
+        }],
+      });
+    }
+
+    return JSON.stringify({
+      should_store: false,
+      profile_facts: [],
+      daily_facts: [],
+    });
+  }
+}
+
+class FailingEmbeddingProvider implements TelegramEmbeddingProvider {
+  readonly model = 'failing-embedding';
+
+  async embed(): Promise<number[][]> {
+    throw new Error('embedding unavailable');
+  }
+}
+
+class InvalidJsonLLMProvider extends MockLLMProvider {
+  async generate(): Promise<string> {
+    return 'not valid json';
+  }
+}
 
 describe('TelegramMemory', () => {
-  it('should map Telegram actor fields to IntelligentMemoryManager.add', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
-    const manager = new IntelligentMemoryManager({
-      llm,
-      vectorEngine,
-      metadataStore,
-      vectorStore,
-    });
-    const telegramMemory = new TelegramMemory(manager);
+  it('should write profile and daily memory files from extracted facts', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      makeDeps(),
+    );
 
-    const result = await telegramMemory.rememberTelegramMessage(
-      '我喜欢喝咖啡',
+    const result = await telegramMemory.remember(
+      'I like coffee and now work in Beijing.',
       {
         userId: 'tg_user_1',
         groupId: 'tg_group_1',
         username: 'alice',
-      }
+      },
     );
 
+    expect(result.skipped).toBe(false);
     expect(result.summary.added).toBeGreaterThan(0);
 
-    const recalled = await telegramMemory.recall('咖啡', {
-      userId: 'tg_user_1',
-      groupId: 'tg_group_1',
-    });
+    const profilePath = path.join(
+      rootDir,
+      'groups',
+      'tg_group_1',
+      'members',
+      'tg_user_1',
+      'PROFILE.md',
+    );
+    const profileContent = await fs.readFile(profilePath, 'utf8');
 
-    expect(recalled.length).toBeGreaterThan(0);
-    expect(recalled.every((item) => item.memory.metadata.userId === 'tg_user_1')).toBe(true);
+    expect(profileContent).toContain('Member Profile');
+    expect(profileContent).toContain('I like coffee');
+
+    const indexPath = path.join(
+      rootDir,
+      'groups',
+      'tg_group_1',
+      'members',
+      'tg_user_1',
+      'INDEX.json',
+    );
+    const indexContent = await fs.readFile(indexPath, 'utf8');
+    expect(indexContent).toContain('"entries"');
   });
 
-  it('should build Telegram prompt context', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
-    const manager = new IntelligentMemoryManager({
-      llm,
-      vectorEngine,
-      metadataStore,
-      vectorStore,
-    });
-    const telegramMemory = new TelegramMemory(manager);
+  it('should return only newly added profile facts for the current message', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      makeDeps(),
+    );
 
-    await telegramMemory.rememberTelegramMessage('我在北京工作', {
+    await telegramMemory.remember('I like coffee', {
+      userId: 'tg_user_added',
+      groupId: 'tg_group_added',
+    });
+
+    const second = await telegramMemory.remember('I work in Beijing', {
+      userId: 'tg_user_added',
+      groupId: 'tg_group_added',
+    });
+
+    expect(second.profileFacts).toHaveLength(1);
+    expect(second.profileFacts[0]?.content).toContain('I work in Beijing');
+    expect(second.summary.profile).toBe(1);
+  });
+
+  it('should merge repeated profile facts instead of duplicating them', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_user_merge',
+      groupId: 'tg_group_merge',
+    });
+    await telegramMemory.remember('I still prefer concise answers.', {
+      userId: 'tg_user_merge',
+      groupId: 'tg_group_merge',
+    });
+
+    const profilePath = path.join(
+      rootDir,
+      'groups',
+      'tg_group_merge',
+      'members',
+      'tg_user_merge',
+      'PROFILE.json',
+    );
+    const profile = JSON.parse(await fs.readFile(profilePath, 'utf8')) as { facts: Array<{ summary: string }> };
+    expect(profile.facts).toHaveLength(1);
+    expect(profile.facts[0]?.summary).toContain('Prefers concise answers');
+  });
+
+  it('should build prompt context from file-first memory', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      makeDeps(),
+    );
+
+    await telegramMemory.remember('I work in Beijing', {
       userId: 'tg_user_2',
       groupId: 'tg_group_2',
     });
 
-    const context = await telegramMemory.buildPromptContext('用户在哪里工作？', {
+    const context = await telegramMemory.context('Where does this user work?', {
       userId: 'tg_user_2',
       groupId: 'tg_group_2',
     });
 
-    expect(context.text).toContain('Relevant long-term memory');
+    expect(context.text).toContain('Member profile:');
     expect(context.memories.length).toBeGreaterThan(0);
   });
 
   it('should allow dependency injection through createTelegramMemory', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
-    const manager = new IntelligentMemoryManager({
-      llm,
-      vectorEngine,
-      metadataStore,
-      vectorStore,
-    });
-
+    const rootDir = await makeTempDir();
     const telegramMemory = await createTelegramMemory(
       {
-        openai: { apiKey: 'test-key' },
-        qdrant: { url: 'http://localhost:6333' },
+        apiKey: 'sk-test',
+        dir: rootDir,
       },
-      { manager }
+      makeDeps(),
     );
 
-    await telegramMemory.rememberTelegramMessage('我喜欢披萨', {
+    const results = await telegramMemory.remember('I like pizza', {
       userId: 'tg_user_3',
       groupId: 'tg_group_3',
     });
 
-    const results = await telegramMemory.recall('披萨', {
-      userId: 'tg_user_3',
-      groupId: 'tg_group_3',
+    expect(results.summary.added).toBeGreaterThan(0);
+  });
+
+  it('should always include profile memory and automatically add only relevant daily memory', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_user_context',
+      groupId: 'tg_group_context',
+    });
+    await telegramMemory.remember('Today I am debugging the payment webhook.', {
+      userId: 'tg_user_context',
+      groupId: 'tg_group_context',
     });
 
-    expect(results.some((result) => result.memory.content.includes('披萨'))).toBe(true);
+    const workContext = await telegramMemory.context('Can you help with the webhook issue?', {
+      userId: 'tg_user_context',
+      groupId: 'tg_group_context',
+    });
+    expect(workContext.text).toContain('Member profile:');
+    expect(workContext.text).toContain('Prefers concise answers');
+    expect(workContext.text).toContain('Relevant recent memory:');
+    expect(workContext.text).toContain('payment webhook');
+
+    const styleContext = await telegramMemory.context('What reply style should I use?', {
+      userId: 'tg_user_context',
+      groupId: 'tg_group_context',
+    });
+    expect(styleContext.text).toContain('Prefers concise answers');
+    expect(styleContext.text).not.toContain('payment webhook');
+  });
+
+  it('should refresh the local index after memory deletion', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    const rememberResult = await telegramMemory.remember('Today I am debugging the payment webhook.', {
+      userId: 'tg_user_delete',
+      groupId: 'tg_group_delete',
+    });
+    const dailyId = rememberResult.dailyFacts[0]?.id;
+    expect(dailyId).toBeTruthy();
+
+    const beforeDelete = await telegramMemory.recall('webhook', {
+      userId: 'tg_user_delete',
+      groupId: 'tg_group_delete',
+    });
+    expect(beforeDelete.some((result) => result.content.includes('payment webhook'))).toBe(true);
+
+    await telegramMemory.deleteMemory(dailyId!);
+
+    const afterDelete = await telegramMemory.recall('webhook', {
+      userId: 'tg_user_delete',
+      groupId: 'tg_group_delete',
+    });
+    expect(afterDelete.some((result) => result.content.includes('payment webhook'))).toBe(false);
+  });
+
+  it('should fall back gracefully when the embedding layer is unavailable', async () => {
+    const rootDir = await makeTempDir();
+    const logger = {
+      debug: jest.fn(),
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+    };
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new FailingEmbeddingProvider(),
+        logger,
+      },
+    );
+
+    await telegramMemory.remember('I prefer concise answers.', {
+      userId: 'tg_user_fallback',
+      groupId: 'tg_group_fallback',
+    });
+
+    const context = await telegramMemory.context('How should I reply?', {
+      userId: 'tg_user_fallback',
+      groupId: 'tg_group_fallback',
+    });
+
+    expect(context.text).toContain('Member profile:');
+    expect(context.text).toContain('Prefers concise answers');
+    expect(logger.warn).toHaveBeenCalled();
+  });
+
+  it('should refresh the local index after memory updates', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new ScenarioLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+      },
+    );
+
+    const rememberResult = await telegramMemory.remember('Today I am debugging the payment webhook.', {
+      userId: 'tg_user_update',
+      groupId: 'tg_group_update',
+    });
+    const dailyId = rememberResult.dailyFacts[0]?.id;
+    expect(dailyId).toBeTruthy();
+
+    await telegramMemory.updateMemory(dailyId!, {
+      content: 'Today the member is debugging the billing webhook.',
+      summary: 'Debugging the billing webhook',
+    });
+
+    const results = await telegramMemory.recall('billing webhook', {
+      userId: 'tg_user_update',
+      groupId: 'tg_group_update',
+    });
+    expect(results.some((result) => result.content.includes('billing webhook'))).toBe(true);
+  });
+
+  it('should skip writes safely when extraction returns invalid JSON', async () => {
+    const rootDir = await makeTempDir();
+    const logger = {
+      debug: jest.fn(),
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+    };
+    const telegramMemory = await createTelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      {
+        llm: new InvalidJsonLLMProvider(),
+        embedder: new MockTelegramEmbeddingProvider(),
+        logger,
+      },
+    );
+
+    const result = await telegramMemory.remember('This should not be stored.', {
+      userId: 'tg_user_invalid',
+      groupId: 'tg_group_invalid',
+    });
+
+    expect(result.skipped).toBe(true);
+    expect(logger.warn).toHaveBeenCalled();
+
+    const context = await telegramMemory.context('anything', {
+      userId: 'tg_user_invalid',
+      groupId: 'tg_group_invalid',
+    });
+    expect(context.text).toContain('No saved profile yet.');
   });
 
   it('should validate missing required config fields', () => {
     const issues = validateTelegramMemoryConfig({
-      openai: { apiKey: '' },
-      qdrant: { url: '' },
+      apiKey: '',
     });
 
-    expect(issues.some((issue) => issue.field === 'openai.apiKey')).toBe(true);
-    expect(issues.some((issue) => issue.field === 'qdrant.url')).toBe(true);
+    expect(issues.some((issue) => issue.field === 'apiKey')).toBe(true);
   });
 
   it('should throw a user-facing config error for invalid config', () => {
-    expect(() => assertValidTelegramMemoryConfig({
-      openai: { apiKey: '' },
-      qdrant: { url: '' },
-    })).toThrow(TelegramMemoryConfigError);
+    expect(() =>
+      assertValidTelegramMemoryConfig({
+        apiKey: '',
+      }),
+    ).toThrow(TelegramMemoryConfigError);
   });
 
   it('should build config from environment variables', () => {
     const config = telegramMemoryConfigFromEnv({
       env: {
         OPENAI_API_KEY: 'sk-test',
-        QDRANT_URL: 'http://localhost:6333',
-        TELEGRAM_MEMORY_SQLITE_PATH: './tmp/memory.db',
+        TELEGRAM_MEMORY_DIR: './tmp/memory',
+        TELEGRAM_MEMORY_RECENT_DAYS: '5',
       },
     });
 
-    expect(config.openai.apiKey).toBe('sk-test');
-    expect(config.qdrant.url).toBe('http://localhost:6333');
-    expect(config.sqlite?.path).toBe('./tmp/memory.db');
+    expect(config.apiKey).toBe('sk-test');
+    expect(config.dir).toBe('./tmp/memory');
+    expect(config.behavior?.recentDays).toBe(5);
   });
 
   it('should create TelegramMemory from environment variables', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
+    const rootDir = await makeTempDir();
     const telegramMemory = await createTelegramMemoryFromEnv(
       {
         env: {
           OPENAI_API_KEY: 'sk-test',
-          QDRANT_URL: 'http://localhost:6333',
+          TELEGRAM_MEMORY_DIR: rootDir,
         },
       },
-      {
-        llm,
-        vectorEngine,
-        metadataStore,
-        vectorStore,
-      }
+      makeDeps(),
     );
 
-    await telegramMemory.rememberTelegramMessage('我喜欢寿司', {
+    await telegramMemory.remember('I like sushi', {
       userId: 'tg_user_4',
       groupId: 'tg_group_4',
     });
 
-    const results = await telegramMemory.recall('寿司', {
+    const results = await telegramMemory.recall('sushi', {
       userId: 'tg_user_4',
       groupId: 'tg_group_4',
     });
 
-    expect(results.some((result) => result.memory.content.includes('寿司'))).toBe(true);
+    expect(results.some((result) => result.content.toLowerCase().includes('sushi'))).toBe(true);
   });
 
   it('should support startup logger hooks', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
+    const rootDir = await makeTempDir();
     const logger = {
       debug: jest.fn(),
       info: jest.fn(),
@@ -168,44 +478,55 @@ describe('TelegramMemory', () => {
 
     await createTelegramMemory(
       {
-        openai: { apiKey: 'sk-test' },
-        qdrant: { url: 'http://localhost:6333' },
+        apiKey: 'sk-test',
+        dir: rootDir,
       },
       {
-        llm,
-        vectorEngine,
-        metadataStore,
-        vectorStore,
+        ...makeDeps(),
         logger,
-      }
+      },
     );
 
-    expect(logger.debug).toHaveBeenCalled();
-    expect(logger.info).toHaveBeenCalled();
-    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      'TelegramMemory preflight completed.',
+      expect.objectContaining({ ok: true }),
+    );
   });
 
-  it('should return health status for injected stores', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
+  it('should fail fast when createTelegramMemory preflight fails', async () => {
+    const rootDir = await makeTempDir();
+    await fs.chmod(rootDir, 0o400);
+
+    await expect(
+      createTelegramMemory(
+        {
+          apiKey: 'sk-test',
+          dir: rootDir,
+        },
+        makeDeps(),
+      ),
+    ).rejects.toThrow('TelegramMemory preflight failed');
+
+    await fs.chmod(rootDir, 0o700);
+  });
+
+  it('should return health status for file storage', async () => {
+    const rootDir = await makeTempDir();
     const telegramMemory = await createTelegramMemory(
       {
-        openai: { apiKey: 'sk-test' },
-        qdrant: { url: 'http://localhost:6333' },
+        apiKey: 'sk-test',
+        dir: rootDir,
       },
-      {
-        llm,
-        vectorEngine,
-        metadataStore,
-        vectorStore,
-      }
+      makeDeps(),
     );
 
     const health = await telegramMemory.checkHealth();
     expect(health.ok).toBe(true);
+    expect(health.checks.some((check) => check.name === 'storage' && check.ok)).toBe(true);
   });
 
   it('should return a product-facing preflight report', async () => {
-    const { llm, vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
+    const rootDir = await makeTempDir();
     const logger = {
       debug: jest.fn(),
       info: jest.fn(),
@@ -214,62 +535,21 @@ describe('TelegramMemory', () => {
     };
     const telegramMemory = await createTelegramMemory(
       {
-        openai: { apiKey: 'sk-test' },
-        qdrant: { url: 'http://localhost:6333' },
+        apiKey: 'sk-test',
+        dir: rootDir,
       },
       {
-        llm,
-        vectorEngine,
-        metadataStore,
-        vectorStore,
+        ...makeDeps(),
         logger,
-      }
+      },
     );
 
     const report = await telegramMemory.preflight();
 
     expect(report.ok).toBe(true);
     expect(report.checks.some((check) => check.name === 'config' && check.ok)).toBe(true);
-    expect(report.checks.some((check) => check.name === 'metadata' && check.ok)).toBe(true);
-    expect(report.checks.some((check) => check.name === 'qdrant' && check.ok)).toBe(true);
-    expect(logger.info).toHaveBeenCalledWith(
-      'TelegramMemory preflight completed.',
-      expect.objectContaining({ ok: true })
-    );
-  });
-
-  it('should log advanced extraction failures through injected logger', async () => {
-    const { vectorEngine, metadataStore, vectorStore } = createIntelligentMemoryTestDeps();
-    const logger = {
-      debug: jest.fn(),
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-    };
-    const failingLLM: LLMProvider = {
-      async generate() {
-        throw new Error('llm exploded');
-      },
-    };
-
-    const manager = new IntelligentMemoryManager({
-      llm: failingLLM,
-      vectorEngine,
-      metadataStore,
-      vectorStore,
-      logger,
-    });
-
-    const result = await manager.add('我喜欢喝咖啡', {
-      userId: 'tg_user_5',
-      sessionId: 'tg_group_5',
-    });
-
-    expect(result.summary.skipped).toBe(1);
-    expect(logger.error).toHaveBeenCalledWith(
-      'LLM extraction failed.',
-      expect.objectContaining({ error: 'llm exploded' })
-    );
+    expect(report.checks.some((check) => check.name === 'storage' && check.ok)).toBe(true);
+    expect(report.checks.some((check) => check.name === 'openai' && check.ok)).toBe(true);
   });
 
   it('should keep the root package export product-focused', async () => {
@@ -280,5 +560,23 @@ describe('TelegramMemory', () => {
     expect('IntelligentMemoryManager' in pkg).toBe(false);
     expect('OpenAIProvider' in pkg).toBe(false);
     expect('QdrantStore' in pkg).toBe(false);
+  });
+
+  it('should allow constructing TelegramMemory directly', async () => {
+    const rootDir = await makeTempDir();
+    const telegramMemory = new TelegramMemory(
+      {
+        apiKey: 'sk-test',
+        dir: rootDir,
+      },
+      makeDeps(),
+    );
+
+    const result = await telegramMemory.remember('I like coffee', {
+      userId: 'tg_user_5',
+      groupId: 'tg_group_5',
+    });
+
+    expect(result.summary.added).toBeGreaterThan(0);
   });
 });

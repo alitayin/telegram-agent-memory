@@ -4,8 +4,7 @@
     "types": ["node"]
   },
   "files": [
-    "src/index.ts",
-    "src/advanced.ts"
+    "src/index.ts"
   ],
   "include": [],
   "exclude": []

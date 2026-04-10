@@ -10,11 +10,6 @@ describe('package manifest', () => {
         require: './dist/index.js',
         default: './dist/index.js',
       },
-      './advanced': {
-        types: './dist/advanced.d.ts',
-        require: './dist/advanced.js',
-        default: './dist/advanced.js',
-      },
       './package.json': './package.json',
     });
   });

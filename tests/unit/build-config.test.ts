@@ -4,7 +4,6 @@ describe('build config', () => {
   it('should compile only product-facing entrypoints', () => {
     expect(buildConfig.files).toEqual([
       'src/index.ts',
-      'src/advanced.ts',
     ]);
   });
 

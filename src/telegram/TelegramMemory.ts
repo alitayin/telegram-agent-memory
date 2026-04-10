@@ -1,69 +1,68 @@
-import { IntelligentMemoryManager } from '../intelligence/IntelligentMemoryManager';
-import type {
-  AddMemoryOptions,
-  BuildContextResult,
-  IntelligentMemoryManagerConfig,
-  MemorySearchOptions,
-  Message,
-  SearchResult,
-} from '../intelligence/manager-types';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { OpenAIProvider } from '../intelligence/OpenAIProvider';
-import { OpenAIEmbedding } from '../vector/OpenAIEmbedding';
-import { SQLiteStore } from '../storage/SQLiteStore';
-import { QdrantStore, QdrantStoreConfig } from '../storage/QdrantStore';
-import { Neo4jConfig, Neo4jStore } from '../storage/Neo4jStore';
-import { Memory } from '../core/types';
+import type { LLMProvider } from '../intelligence/types';
 import type { MemoryLogger } from '../intelligence/logger';
+import {
+  StoredDailyLog,
+  StoredMemoryFact,
+  StoredProfile,
+  TelegramFileMemoryStore,
+} from './file-memory';
+import {
+  buildEmbeddingInput,
+  OpenAIEmbeddingProvider,
+  scoreIndexedEntry,
+  StoredLocalIndex,
+  StoredLocalIndexEntry,
+  TelegramEmbeddingProvider,
+  tokenizeQuery,
+} from './local-index';
 
 export interface TelegramActor {
   userId: string;
   groupId: string;
   username?: string;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface TelegramRecallOptions {
   userId: string;
-  groupId?: string;
+  groupId: string;
   limit?: number;
   minImportance?: number;
-  factTypes?: string[];
-  includeGraph?: boolean;
+  includeProfile?: boolean;
+  recentDays?: number;
 }
 
 export interface TelegramPromptContextOptions extends TelegramRecallOptions {}
 
 export interface TelegramMemoryOpenAIConfig {
   apiKey: string;
-  llmModel?: string;
-  embeddingModel?: string;
+  model?: string;
   baseURL?: string;
 }
 
-export interface TelegramMemorySQLiteConfig {
-  path?: string;
+export interface TelegramMemoryStorageConfig {
+  rootDir?: string;
 }
 
-export interface TelegramMemoryQdrantConfig {
-  url: string;
-  apiKey?: string;
-  collectionName?: string;
-  vectorSize?: number;
-  distance?: QdrantStoreConfig['distance'];
-  timeout?: number;
+export interface TelegramMemoryBehaviorConfig {
+  recentDays?: number;
+  maxProfileFacts?: number;
+  maxFactsPerMessage?: number;
 }
 
 export interface TelegramMemoryConfig {
-  openai: TelegramMemoryOpenAIConfig;
-  qdrant: TelegramMemoryQdrantConfig;
-  sqlite?: TelegramMemorySQLiteConfig;
-  neo4j?: Neo4jConfig;
-  autoCleanup?: boolean;
-  cleanupInterval?: number;
-  healthCheck?: {
-    verifyQdrantOnStartup?: boolean;
-    verifyNeo4jOnStartup?: boolean;
-  };
+  apiKey?: string;
+  model?: string;
+  baseURL?: string;
+  dir?: string;
+  whatToRemember?: string;
+  openai?: TelegramMemoryOpenAIConfig;
+  storage?: TelegramMemoryStorageConfig;
+  behavior?: TelegramMemoryBehaviorConfig;
 }
 
 export interface TelegramMemoryConfigValidationIssue {
@@ -76,13 +75,11 @@ export interface TelegramMemoryFromEnvOptions {
 }
 
 export interface TelegramMemoryDependencies {
-  manager?: IntelligentMemoryManager;
-  llm?: IntelligentMemoryManagerConfig['llm'];
-  vectorEngine?: IntelligentMemoryManagerConfig['vectorEngine'];
-  metadataStore?: IntelligentMemoryManagerConfig['metadataStore'];
-  vectorStore?: IntelligentMemoryManagerConfig['vectorStore'];
-  graphStore?: IntelligentMemoryManagerConfig['graphStore'];
+  llm?: LLMProvider;
   logger?: TelegramMemoryLogger;
+  store?: TelegramFileMemoryStore;
+  embedder?: TelegramEmbeddingProvider;
+  now?: () => Date;
 }
 
 export type TelegramMemoryLogger = MemoryLogger;
@@ -90,14 +87,14 @@ export type TelegramMemoryLogger = MemoryLogger;
 export interface TelegramMemoryHealthReport {
   ok: boolean;
   checks: Array<{
-    name: 'qdrant' | 'neo4j';
+    name: 'storage' | 'openai';
     ok: boolean;
     message?: string;
   }>;
 }
 
 export interface TelegramMemoryPreflightCheck {
-  name: 'config' | 'metadata' | 'qdrant' | 'neo4j';
+  name: 'config' | 'storage' | 'openai';
   ok: boolean;
   fatal: boolean;
   message?: string;
@@ -107,6 +104,36 @@ export interface TelegramMemoryPreflightCheck {
 export interface TelegramMemoryPreflightReport {
   ok: boolean;
   checks: TelegramMemoryPreflightCheck[];
+}
+
+export interface TelegramRememberResult {
+  profileFacts: StoredMemoryFact[];
+  dailyFacts: StoredMemoryFact[];
+  skipped: boolean;
+  summary: {
+    added: number;
+    profile: number;
+    daily: number;
+  };
+}
+
+export interface TelegramRecallResult {
+  id: string;
+  kind: 'profile' | 'daily';
+  content: string;
+  summary: string;
+  category: string;
+  importance: number;
+  score: number;
+  path: string;
+  updatedAt: string;
+}
+
+export interface TelegramPromptMemory extends TelegramRecallResult {}
+
+export interface BuildContextResult {
+  text: string;
+  memories: TelegramPromptMemory[];
 }
 
 export class TelegramMemoryConfigError extends Error {
@@ -119,91 +146,441 @@ export class TelegramMemoryConfigError extends Error {
   }
 }
 
-export class TelegramMemory {
-  constructor(
-    private readonly manager: IntelligentMemoryManager,
-    private readonly logger?: TelegramMemoryLogger,
-    private readonly healthDependencies?: {
-      metadataStore?: IntelligentMemoryManagerConfig['metadataStore'];
-      vectorStore?: IntelligentMemoryManagerConfig['vectorStore'];
-      graphStore?: IntelligentMemoryManagerConfig['graphStore'];
-      config?: TelegramMemoryConfig;
+type ExtractionFact = {
+  kind: 'profile' | 'daily';
+  content: string;
+  summary: string;
+  category?: string;
+  tags?: string[];
+  importance?: number;
+  confidence?: number;
+};
+
+type ExtractionPayload = {
+  should_store?: boolean;
+  profile_facts?: ExtractionFact[];
+  daily_facts?: ExtractionFact[];
+};
+
+const DEFAULT_STORAGE_DIR = path.resolve(process.cwd(), '.telegram-agent-memory');
+const DEFAULT_RECENT_DAYS = 3;
+const DEFAULT_MAX_PROFILE_FACTS = 40;
+const DEFAULT_MAX_FACTS_PER_MESSAGE = 8;
+const DEFAULT_PROFILE_CONTEXT_FACTS = 6;
+const DEFAULT_DAILY_CONTEXT_FACTS = 5;
+const DAILY_RECALL_MIN_SCORE = 0.45;
+
+function clampImportance(value: number | undefined): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return 0.5;
+  }
+  return Math.max(0, Math.min(1, value));
+}
+
+function normalizeTags(tags: string[] | undefined): string[] {
+  if (!Array.isArray(tags)) {
+    return [];
+  }
+  return Array.from(
+    new Set(
+      tags
+        .map((tag) => String(tag).trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ).slice(0, 8);
+}
+
+function normalizeCategory(value: string | undefined): string {
+  const trimmed = value?.trim().toLowerCase();
+  return trimmed || 'other';
+}
+
+function scoreFact(fact: StoredMemoryFact, query: string): number {
+  const text = `${fact.summary}\n${fact.content}\n${fact.tags.join(' ')}`.toLowerCase();
+  const tokens = query
+    .toLowerCase()
+    .split(/\s+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  let matchCount = 0;
+  for (const token of tokens) {
+    if (text.includes(token)) {
+      matchCount += 1;
     }
-  ) {}
+  }
 
-  async rememberTelegramMessage(
-    message: string | Message | Message[],
-    actor: TelegramActor,
-    options: Omit<AddMemoryOptions, 'userId' | 'sessionId' | 'metadata'> = {}
+  const lexical = tokens.length === 0 ? 0.3 : matchCount / tokens.length;
+  return lexical * 0.7 + fact.importance * 0.3;
+}
+
+function formatDateKey(now: Date): string {
+  return now.toISOString().slice(0, 10);
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function maybeParseJson(text: string): ExtractionPayload | null {
+  try {
+    return JSON.parse(text) as ExtractionPayload;
+  } catch {
+    const match = text.match(/\{[\s\S]*\}/);
+    if (!match) {
+      return null;
+    }
+    try {
+      return JSON.parse(match[0]) as ExtractionPayload;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function ensureArray<T>(value: T[] | undefined): T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+export class TelegramMemory {
+  private readonly store: TelegramFileMemoryStore;
+  private readonly llm: LLMProvider;
+  private readonly embedder: TelegramEmbeddingProvider;
+  private readonly logger?: TelegramMemoryLogger;
+  private readonly now: () => Date;
+  private readonly rootDir: string;
+  private readonly recentDays: number;
+  private readonly maxProfileFacts: number;
+  private readonly maxFactsPerMessage: number;
+  private readonly rawConfig: TelegramMemoryConfig;
+  private readonly whatToRemember?: string;
+
+  constructor(
+    config: TelegramMemoryConfig,
+    deps: TelegramMemoryDependencies = {},
   ) {
-    return this.manager.add(message, {
-      ...options,
-      userId: actor.userId,
-      sessionId: actor.groupId,
-      metadata: {
-        telegram: {
-          username: actor.username,
-        },
-        ...actor.metadata,
-      },
+    assertValidTelegramMemoryConfig(config);
+    this.rawConfig = normalizeTelegramMemoryConfig(config);
+    this.logger = deps.logger;
+    this.now = deps.now ?? (() => new Date());
+    this.rootDir = path.resolve(this.rawConfig.storage?.rootDir ?? DEFAULT_STORAGE_DIR);
+    this.store = deps.store ?? new TelegramFileMemoryStore(this.rootDir);
+    this.llm = deps.llm ?? new OpenAIProvider({
+      apiKey: this.rawConfig.openai!.apiKey,
+      model: this.rawConfig.openai?.model,
+      baseURL: this.rawConfig.openai?.baseURL,
+      logger: deps.logger,
     });
+    this.embedder = deps.embedder ?? new OpenAIEmbeddingProvider({
+      apiKey: this.rawConfig.openai!.apiKey,
+      baseURL: this.rawConfig.openai?.baseURL,
+    });
+    this.recentDays = Math.max(1, this.rawConfig.behavior?.recentDays ?? DEFAULT_RECENT_DAYS);
+    this.maxProfileFacts = Math.max(
+      1,
+      this.rawConfig.behavior?.maxProfileFacts ?? DEFAULT_MAX_PROFILE_FACTS,
+    );
+    this.maxFactsPerMessage = Math.max(
+      1,
+      this.rawConfig.behavior?.maxFactsPerMessage ?? DEFAULT_MAX_FACTS_PER_MESSAGE,
+    );
+    this.whatToRemember = this.rawConfig.whatToRemember?.trim() || undefined;
   }
 
-  async recall(query: string, options: TelegramRecallOptions): Promise<SearchResult[]> {
-    return this.manager.search(query, this.toMemorySearchOptions(options));
+  async rememberTelegramMessage(message: string, actor: TelegramActor): Promise<TelegramRememberResult> {
+    await this.store.ensureReady();
+
+    const extraction = await this.extractFacts(message, actor);
+    const profileFacts = ensureArray(extraction.profile_facts).slice(0, this.maxFactsPerMessage);
+    const dailyFacts = ensureArray(extraction.daily_facts).slice(0, this.maxFactsPerMessage);
+    const shouldStore =
+      extraction.should_store !== false && (profileFacts.length > 0 || dailyFacts.length > 0);
+
+    if (!shouldStore) {
+      return {
+        profileFacts: [],
+        dailyFacts: [],
+        skipped: true,
+        summary: {
+          added: 0,
+          profile: 0,
+          daily: 0,
+        },
+      };
+    }
+
+    const now = this.now();
+    const isoNow = now.toISOString();
+    const dateKey = formatDateKey(now);
+
+    const profile = await this.store.readProfile(actor.groupId, actor.userId);
+    profile.actor.username = actor.username ?? profile.actor.username;
+    const mergedProfile = this.mergeProfileFacts(profile, profileFacts, actor, message, isoNow);
+    profile.facts = mergedProfile.nextFacts;
+    profile.updatedAt = isoNow;
+    await this.store.writeProfile(profile);
+
+    const daily = await this.store.readDailyLog(actor.groupId, actor.userId, dateKey);
+    daily.actor.username = actor.username ?? daily.actor.username;
+    const mappedDailyFacts = dailyFacts.map((fact) =>
+      this.toStoredFact(fact, {
+        actor,
+        sourceText: message,
+        nowIso: isoNow,
+        kind: 'daily',
+        path: this.store.toRelativePath(
+          path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'memory', `${dateKey}.md`),
+        ),
+      }),
+    );
+    daily.entries.push(...mappedDailyFacts);
+    daily.updatedAt = isoNow;
+    await this.store.writeDailyLog(daily);
+    await this.refreshLocalIndexSafely(actor.groupId, actor.userId);
+
+    this.logger?.info?.('TelegramMemory stored extracted facts.', {
+      userId: actor.userId,
+      groupId: actor.groupId,
+      profileFacts: mergedProfile.nextFacts.length,
+      addedProfileFacts: mergedProfile.addedFacts.length,
+      addedDailyFacts: mappedDailyFacts.length,
+    });
+
+    return {
+      profileFacts: mergedProfile.addedFacts,
+      dailyFacts: mappedDailyFacts,
+      skipped: false,
+      summary: {
+        added: mergedProfile.addedFacts.length + mappedDailyFacts.length,
+        profile: mergedProfile.addedFacts.length,
+        daily: mappedDailyFacts.length,
+      },
+    };
   }
 
-  async buildPromptContext(
-    query: string,
-    options: TelegramPromptContextOptions
-  ): Promise<BuildContextResult> {
-    return this.manager.buildContext(query, this.toMemorySearchOptions(options));
+  async remember(message: string, actor: TelegramActor): Promise<TelegramRememberResult> {
+    return this.rememberTelegramMessage(message, actor);
   }
 
-  async getUserMemoryStats(userId: string) {
-    return this.manager.getStats(userId);
+  async recall(query: string, options: TelegramRecallOptions): Promise<TelegramRecallResult[]> {
+    const facts = await this.searchIndexedFacts(query, options);
+    return facts
+      .slice(0, Math.max(1, options.limit ?? 8))
+      .map((fact) => ({
+        id: fact.id,
+        kind: fact.kind,
+        content: fact.content,
+        summary: fact.summary,
+        category: fact.category,
+        importance: fact.importance,
+        score: fact.score,
+        path: fact.path,
+        updatedAt: fact.updatedAt,
+      }));
   }
 
-  async getMemory(memoryId: string): Promise<Memory | null> {
-    return this.manager.get(memoryId);
+  async buildPromptContext(query: string, options: TelegramPromptContextOptions): Promise<BuildContextResult> {
+    const profile = await this.store.readProfile(options.groupId, options.userId);
+    const stableProfileFacts = this.store
+      .sortFactsByUpdatedAt(profile.facts)
+      .sort((left, right) => right.importance - left.importance || scoreFact(right, query) - scoreFact(left, query))
+      .slice(0, DEFAULT_PROFILE_CONTEXT_FACTS);
+    const recentMemories = (await this.searchIndexedFacts(query, {
+      ...options,
+      includeProfile: false,
+      limit: DEFAULT_DAILY_CONTEXT_FACTS,
+    }))
+      .filter((fact) => fact.kind === 'daily' && fact.score >= DAILY_RECALL_MIN_SCORE)
+      .slice(0, DEFAULT_DAILY_CONTEXT_FACTS);
+
+    const memories: TelegramPromptMemory[] = [
+      ...stableProfileFacts.map((fact) => ({
+        id: fact.id,
+        kind: fact.kind,
+        content: fact.content,
+        summary: fact.summary,
+        category: fact.category,
+        importance: fact.importance,
+        score: scoreFact(fact, query),
+        path: fact.path,
+        updatedAt: fact.updatedAt,
+      })),
+      ...recentMemories,
+    ];
+    const lines: string[] = [
+      `Telegram memory context for user ${options.userId} in group ${options.groupId}.`,
+      `Current message: ${query}`,
+      '',
+    ];
+
+    if (stableProfileFacts.length === 0) {
+      lines.push('Member profile:');
+      lines.push('- No saved profile yet.');
+    } else {
+      lines.push('Member profile:');
+      for (const fact of stableProfileFacts) {
+        lines.push(`- ${fact.summary} | category=${fact.category} | importance=${fact.importance.toFixed(2)}`);
+      }
+    }
+
+    lines.push('');
+
+    if (recentMemories.length === 0) {
+      lines.push('Relevant recent memory:');
+      lines.push('- No relevant recent memory found.');
+    } else {
+      lines.push('Relevant recent memory:');
+      for (const memory of recentMemories) {
+        lines.push(
+          `- ${memory.summary} | date=${memory.updatedAt.slice(0, 10)} | category=${memory.category} | score=${memory.score.toFixed(2)}`,
+        );
+        lines.push(`  ${memory.content}`);
+      }
+    }
+
+    return {
+      text: `${lines.join('\n')}\n`,
+      memories,
+    };
   }
 
-  async updateMemory(memoryId: string, updates: Partial<Memory>) {
-    return this.manager.update(memoryId, updates);
+  async context(query: string, options: TelegramPromptContextOptions): Promise<BuildContextResult> {
+    return this.buildPromptContext(query, options);
   }
 
-  async deleteMemory(memoryId: string) {
-    return this.manager.delete(memoryId);
+  async getUserMemoryStats(userId: string, groupId: string): Promise<{
+    profileFacts: number;
+    dailyFacts: number;
+    totalFacts: number;
+    lastUpdatedAt?: string;
+  }> {
+    return this.store.getUserStats(groupId, userId);
   }
 
-  async getMemoryHistory(memoryId: string) {
-    return this.manager.getHistory(memoryId);
+  async getMemory(memoryId: string): Promise<StoredMemoryFact | null> {
+    return this.store.getFactById(memoryId);
+  }
+
+  async updateMemory(memoryId: string, updates: Partial<Pick<StoredMemoryFact, 'content' | 'summary' | 'importance' | 'tags'>>): Promise<StoredMemoryFact | null> {
+    const existing = await this.store.getFactById(memoryId);
+    if (!existing) {
+      return null;
+    }
+
+    const actor = {
+      userId: existing.userId ?? '',
+      groupId: existing.groupId,
+    };
+
+    if (existing.kind === 'profile' && existing.userId) {
+      const profile = await this.store.readProfile(existing.groupId, existing.userId);
+      const index = profile.facts.findIndex((fact) => fact.id === memoryId);
+      if (index === -1) {
+        return null;
+      }
+      const updated: StoredMemoryFact = {
+        ...profile.facts[index],
+        content: updates.content ?? profile.facts[index].content,
+        summary: updates.summary ?? profile.facts[index].summary,
+        importance: clampImportance(updates.importance ?? profile.facts[index].importance),
+        tags: updates.tags ? normalizeTags(updates.tags) : profile.facts[index].tags,
+        updatedAt: this.now().toISOString(),
+      };
+      profile.facts[index] = updated;
+      profile.updatedAt = updated.updatedAt;
+      await this.store.writeProfile(profile);
+      await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
+      return updated;
+    }
+
+    if (existing.kind === 'daily' && existing.userId) {
+      const dateKey = path.basename(existing.path).replace(/\.md$/, '');
+      const daily = await this.store.readDailyLog(actor.groupId, actor.userId, dateKey);
+      const index = daily.entries.findIndex((fact) => fact.id === memoryId);
+      if (index === -1) {
+        return null;
+      }
+      const updated: StoredMemoryFact = {
+        ...daily.entries[index],
+        content: updates.content ?? daily.entries[index].content,
+        summary: updates.summary ?? daily.entries[index].summary,
+        importance: clampImportance(updates.importance ?? daily.entries[index].importance),
+        tags: updates.tags ? normalizeTags(updates.tags) : daily.entries[index].tags,
+        updatedAt: this.now().toISOString(),
+      };
+      daily.entries[index] = updated;
+      daily.updatedAt = updated.updatedAt;
+      await this.store.writeDailyLog(daily);
+      await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
+      return updated;
+    }
+
+    return null;
+  }
+
+  async deleteMemory(memoryId: string): Promise<boolean> {
+    const existing = await this.store.getFactById(memoryId);
+    if (!existing?.userId) {
+      return false;
+    }
+
+    if (existing.kind === 'profile') {
+      const profile = await this.store.readProfile(existing.groupId, existing.userId);
+      const nextFacts = profile.facts.filter((fact) => fact.id !== memoryId);
+      if (nextFacts.length === profile.facts.length) {
+        return false;
+      }
+      profile.facts = nextFacts;
+      profile.updatedAt = this.now().toISOString();
+      await this.store.writeProfile(profile);
+      await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
+      return true;
+    }
+
+    const dateKey = path.basename(existing.path).replace(/\.md$/, '');
+    const daily = await this.store.readDailyLog(existing.groupId, existing.userId, dateKey);
+    const nextEntries = daily.entries.filter((fact) => fact.id !== memoryId);
+    if (nextEntries.length === daily.entries.length) {
+      return false;
+    }
+    daily.entries = nextEntries;
+    daily.updatedAt = this.now().toISOString();
+    await this.store.writeDailyLog(daily);
+    await this.refreshLocalIndexSafely(existing.groupId, existing.userId);
+    return true;
+  }
+
+  async getMemoryHistory(memoryId: string): Promise<StoredMemoryFact[]> {
+    const fact = await this.getMemory(memoryId);
+    return fact ? [fact] : [];
   }
 
   async checkHealth(): Promise<TelegramMemoryHealthReport> {
     const checks: TelegramMemoryHealthReport['checks'] = [];
 
-    if (this.healthDependencies?.vectorStore instanceof QdrantStore) {
-      try {
-        await this.healthDependencies.vectorStore.initialize();
-        checks.push({ name: 'qdrant', ok: true });
-      } catch (error) {
-        checks.push({
-          name: 'qdrant',
-          ok: false,
-          message: formatErrorMessage(error),
-        });
-      }
-    }
-
-    if (this.healthDependencies?.graphStore instanceof Neo4jStore) {
-      const ok = await this.healthDependencies.graphStore.verifyConnectivity();
+    try {
+      await this.store.ensureReady();
+      const probeFile = path.join(this.rootDir, '.healthcheck');
+      await fs.writeFile(probeFile, 'ok', 'utf8');
+      await fs.unlink(probeFile);
       checks.push({
-        name: 'neo4j',
-        ok,
-        message: ok ? undefined : 'Neo4j connectivity check failed.',
+        name: 'storage',
+        ok: true,
+      });
+    } catch (error) {
+      checks.push({
+        name: 'storage',
+        ok: false,
+        message: formatErrorMessage(error),
       });
     }
+
+    const apiKey = this.rawConfig.openai?.apiKey?.trim() ?? '';
+    checks.push({
+      name: 'openai',
+      ok: Boolean(apiKey),
+      message: apiKey ? undefined : 'OpenAI API key is missing.',
+    });
 
     return {
       ok: checks.every((check) => check.ok),
@@ -212,91 +589,36 @@ export class TelegramMemory {
   }
 
   async preflight(): Promise<TelegramMemoryPreflightReport> {
-    const checks: TelegramMemoryPreflightCheck[] = [];
-
-    const config = this.healthDependencies?.config;
-    checks.push({
-      name: 'config',
-      ok: Boolean(config?.openai?.apiKey?.trim() && config?.qdrant?.url?.trim()),
-      fatal: true,
-      message: config
-        ? 'TelegramMemory configuration is present.'
-        : 'TelegramMemory was created without a tracked config snapshot.',
-      details: config ? {
-        hasOpenAIKey: Boolean(config.openai.apiKey?.trim()),
-        hasQdrantUrl: Boolean(config.qdrant.url?.trim()),
-        hasNeo4j: Boolean(config.neo4j),
-      } : undefined,
-    });
-
-    const metadataStore = this.healthDependencies?.metadataStore;
-    if (metadataStore) {
-      try {
-        const stats = await metadataStore.getStats();
-        checks.push({
-          name: 'metadata',
-          ok: true,
-          fatal: true,
-          message: 'Metadata store is reachable.',
-          details: {
-            storeType: metadataStore.constructor?.name ?? 'UnknownStore',
-            totalMemories: stats.totalMemories,
-          },
-        });
-      } catch (error) {
-        checks.push({
-          name: 'metadata',
-          ok: false,
-          fatal: true,
-          message: `Metadata store check failed. ${formatErrorMessage(error)}`,
-          details: {
-            storeType: metadataStore.constructor?.name ?? 'UnknownStore',
-          },
-        });
-      }
-    } else {
-      checks.push({
-        name: 'metadata',
+    const checks: TelegramMemoryPreflightCheck[] = [
+      {
+        name: 'config',
         ok: true,
-        fatal: false,
-        message: 'Metadata store preflight skipped because no store diagnostics were provided.',
-      });
-    }
+        fatal: true,
+        message: 'TelegramMemory configuration is present.',
+        details: {
+          rootDir: this.rootDir,
+          recentDays: this.recentDays,
+          maxProfileFacts: this.maxProfileFacts,
+        },
+      },
+    ];
 
     const health = await this.checkHealth();
-    const qdrantHealth = health.checks.find((check) => check.name === 'qdrant');
-    if (qdrantHealth) {
-      checks.push({
-        name: 'qdrant',
-        ok: qdrantHealth.ok,
-        fatal: true,
-        message: qdrantHealth.message ?? 'qdrant is reachable.',
-      });
-    } else {
-      checks.push({
-        name: 'qdrant',
-        ok: true,
-        fatal: false,
-        message: 'Qdrant preflight skipped because vector store diagnostics are not available.',
-      });
-    }
+    const storage = health.checks.find((check) => check.name === 'storage');
+    const openai = health.checks.find((check) => check.name === 'openai');
 
-    const neo4jHealth = health.checks.find((check) => check.name === 'neo4j');
-    if (neo4jHealth) {
-      checks.push({
-        name: 'neo4j',
-        ok: neo4jHealth.ok,
-        fatal: false,
-        message: neo4jHealth.message ?? 'neo4j is reachable.',
-      });
-    } else {
-      checks.push({
-        name: 'neo4j',
-        ok: true,
-        fatal: false,
-        message: 'Neo4j preflight skipped because graph storage is not configured.',
-      });
-    }
+    checks.push({
+      name: 'storage',
+      ok: storage?.ok ?? false,
+      fatal: true,
+      message: storage?.message ?? 'Storage is writable.',
+    });
+    checks.push({
+      name: 'openai',
+      ok: openai?.ok ?? false,
+      fatal: true,
+      message: openai?.message ?? 'OpenAI configuration is available.',
+    });
 
     const report = {
       ok: checks.every((check) => check.ok || !check.fatal),
@@ -304,7 +626,7 @@ export class TelegramMemory {
     };
     this.logger?.info?.('TelegramMemory preflight completed.', {
       ok: report.ok,
-      checks: checks.map((check) => ({
+      checks: report.checks.map((check) => ({
         name: check.name,
         ok: check.ok,
         fatal: check.fatal,
@@ -313,188 +635,377 @@ export class TelegramMemory {
     return report;
   }
 
-  get rawManager(): IntelligentMemoryManager {
-    return this.manager;
+  private async extractFacts(message: string, actor: TelegramActor): Promise<ExtractionPayload> {
+    const prompt = [
+      'You are extracting durable Telegram member memory.',
+      'Return strict JSON.',
+      'Only keep information worth remembering for future group interactions.',
+      'Schema:',
+      '{',
+      '  "should_store": boolean,',
+      '  "profile_facts": [{"kind":"profile","summary":"...","content":"...","category":"...","tags":["..."],"importance":0.0,"confidence":0.0}],',
+      '  "daily_facts": [{"kind":"daily","summary":"...","content":"...","category":"...","tags":["..."],"importance":0.0,"confidence":0.0}]',
+      '}',
+      'Profile facts are stable preferences, identity, habits, long-term relationships, ongoing work, recurring patterns.',
+      'Daily facts are recent events, plans, updates, one-off situations.',
+      'Do not include trivia, greetings, filler, or raw transcript copies.',
+      this.whatToRemember
+        ? `Additional memory policy from the user:\n${this.whatToRemember}`
+        : 'Additional memory policy from the user:\nUse the default policy only.',
+      `groupId: ${actor.groupId}`,
+      `userId: ${actor.userId}`,
+      `username: ${actor.username ?? ''}`,
+      `message: ${JSON.stringify(message)}`,
+    ].join('\n');
+
+    const raw = await this.llm.generate(prompt, {
+      temperature: 0.1,
+      maxTokens: 1200,
+      responseFormat: 'json_object',
+    });
+    const parsed = maybeParseJson(raw);
+    if (!parsed) {
+      this.logger?.warn?.('TelegramMemory extraction returned invalid JSON.', {
+        raw,
+        userId: actor.userId,
+        groupId: actor.groupId,
+      });
+      return { should_store: false, profile_facts: [], daily_facts: [] };
+    }
+    return parsed;
   }
 
-  private toMemorySearchOptions(options: TelegramRecallOptions): MemorySearchOptions {
+  private mergeProfileFacts(
+    profile: StoredProfile,
+    incomingFacts: ExtractionFact[],
+    actor: TelegramActor,
+    sourceText: string,
+    nowIso: string,
+  ): {
+    nextFacts: StoredMemoryFact[];
+    addedFacts: StoredMemoryFact[];
+  } {
+    const bySummary = new Map<string, StoredMemoryFact>();
+    const addedFacts: StoredMemoryFact[] = [];
+    for (const fact of profile.facts) {
+      bySummary.set(fact.summary.trim().toLowerCase(), fact);
+    }
+
+    for (const fact of incomingFacts) {
+      const key = fact.summary.trim().toLowerCase();
+      const mapped = this.toStoredFact(fact, {
+        actor,
+        sourceText,
+        nowIso,
+        kind: 'profile',
+        path: this.store.toRelativePath(
+          path.join(this.rootDir, 'groups', actor.groupId, 'members', actor.userId, 'PROFILE.md'),
+        ),
+      });
+      const existing = bySummary.get(key);
+      if (!existing) {
+        bySummary.set(key, mapped);
+        addedFacts.push(mapped);
+        continue;
+      }
+      bySummary.set(key, {
+        ...existing,
+        content: mapped.content,
+        summary: mapped.summary,
+        category: mapped.category,
+        tags: normalizeTags([...existing.tags, ...mapped.tags]),
+        importance: Math.max(existing.importance, mapped.importance),
+        confidence: Math.max(existing.confidence, mapped.confidence),
+        updatedAt: nowIso,
+        sourceText: mapped.sourceText,
+      });
+    }
+
     return {
-      userId: options.userId,
-      sessionId: options.groupId,
-      limit: options.limit,
-      minImportance: options.minImportance,
-      factTypes: options.factTypes,
-      includeGraph: options.includeGraph,
+      nextFacts: this.store
+        .sortFactsByUpdatedAt(Array.from(bySummary.values()))
+        .slice(0, this.maxProfileFacts),
+      addedFacts,
     };
+  }
+
+  private toStoredFact(
+    fact: ExtractionFact,
+    params: {
+      actor: TelegramActor;
+      sourceText: string;
+      nowIso: string;
+      kind: 'profile' | 'daily';
+      path: string;
+    },
+  ): StoredMemoryFact {
+    return {
+      id: randomUUID(),
+      kind: params.kind,
+      scope: 'user',
+      userId: params.actor.userId,
+      groupId: params.actor.groupId,
+      content: fact.content.trim(),
+      summary: fact.summary.trim(),
+      category: normalizeCategory(fact.category),
+      tags: normalizeTags(fact.tags),
+      importance: clampImportance(fact.importance),
+      confidence: clampImportance(fact.confidence ?? 0.8),
+      sourceText: params.sourceText,
+      createdAt: params.nowIso,
+      updatedAt: params.nowIso,
+      path: params.path,
+    };
+  }
+
+  private async searchIndexedFacts(
+    query: string,
+    options: TelegramRecallOptions,
+  ): Promise<Array<TelegramRecallResult & { score: number }>> {
+    const minImportance = options.minImportance ?? 0;
+    const limit = Math.max(1, options.limit ?? 8);
+    const allFacts = await this.collectFactsForUser(
+      options.groupId,
+      options.userId,
+      Math.max(1, options.recentDays ?? this.recentDays),
+      options.includeProfile !== false,
+    );
+    if (allFacts.length === 0) {
+      return [];
+    }
+
+    const index = await this.ensureLocalIndex(options.groupId, options.userId);
+    const now = this.now();
+    const queryTokens = tokenizeQuery(query);
+    const queryEmbedding = await this.embedQuery(query);
+    const indexedById = new Map(index.entries.map((entry) => [entry.factId, entry]));
+
+    return allFacts
+      .filter((fact) => fact.importance >= minImportance)
+      .map((fact) => {
+        const indexed = indexedById.get(fact.id);
+        const score = indexed
+          ? scoreIndexedEntry({
+            entry: indexed,
+            query,
+            queryTokens,
+            queryEmbedding,
+            now,
+          })
+          : scoreFact(fact, query);
+        return {
+          id: fact.id,
+          kind: fact.kind,
+          content: fact.content,
+          summary: fact.summary,
+          category: fact.category,
+          importance: fact.importance,
+          score,
+          path: fact.path,
+          updatedAt: fact.updatedAt,
+        };
+      })
+      .sort((left, right) => right.score - left.score || new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime())
+      .slice(0, limit);
+  }
+
+  private async collectFactsForUser(
+    groupId: string,
+    userId: string,
+    recentDays: number,
+    includeProfile: boolean,
+  ): Promise<StoredMemoryFact[]> {
+    const profile = await this.store.readProfile(groupId, userId);
+    const dailies = await this.store.listRecentDailyLogs(groupId, userId, recentDays);
+    const facts: StoredMemoryFact[] = [];
+
+    if (includeProfile) {
+      facts.push(...profile.facts);
+    }
+    for (const daily of dailies) {
+      facts.push(...daily.entries);
+    }
+
+    return facts;
+  }
+
+  private async ensureLocalIndex(groupId: string, userId: string): Promise<StoredLocalIndex> {
+    const current = await this.store.readLocalIndex(groupId, userId);
+    const facts = await this.collectFactsForUser(groupId, userId, 3650, true);
+    const factFingerprint = facts.map((fact) => `${fact.id}:${fact.updatedAt}`).sort().join('|');
+    const indexFingerprint = current.entries.map((entry) => `${entry.factId}:${entry.updatedAt}`).sort().join('|');
+
+    if (current.model === this.embedder.model && factFingerprint === indexFingerprint) {
+      return current;
+    }
+
+    try {
+      return await this.rebuildLocalIndex(groupId, userId, current, facts);
+    } catch (error) {
+      this.logger?.warn?.('TelegramMemory local index rebuild failed. Falling back to lexical ranking.', {
+        error: formatErrorMessage(error),
+        userId,
+        groupId,
+      });
+      return current;
+    }
+  }
+
+  private async rebuildLocalIndex(
+    groupId: string,
+    userId: string,
+    existingIndex?: StoredLocalIndex,
+    knownFacts?: StoredMemoryFact[],
+  ): Promise<StoredLocalIndex> {
+    const facts = knownFacts ?? await this.collectFactsForUser(groupId, userId, 3650, true);
+    const previous = existingIndex ?? await this.store.readLocalIndex(groupId, userId);
+    const reusable = new Map<string, StoredLocalIndexEntry>();
+    for (const entry of previous.entries) {
+      reusable.set(`${entry.factId}:${entry.updatedAt}:${previous.model}`, entry);
+    }
+
+    const entries: StoredLocalIndexEntry[] = [];
+    const textsToEmbed: string[] = [];
+    const pendingFacts: StoredMemoryFact[] = [];
+
+    for (const fact of facts) {
+      const cacheKey = `${fact.id}:${fact.updatedAt}:${this.embedder.model}`;
+      const cached = reusable.get(cacheKey);
+      if (cached) {
+        entries.push(cached);
+        continue;
+      }
+      pendingFacts.push(fact);
+      textsToEmbed.push(buildEmbeddingInput(fact));
+    }
+
+    if (pendingFacts.length > 0) {
+      const embeddings = await this.embedTexts(textsToEmbed);
+      for (let index = 0; index < pendingFacts.length; index += 1) {
+        const fact = pendingFacts[index];
+        entries.push({
+          factId: fact.id,
+          kind: fact.kind,
+          path: fact.path,
+          updatedAt: fact.updatedAt,
+          summary: fact.summary,
+          content: fact.content,
+          category: fact.category,
+          tags: fact.tags,
+          importance: fact.importance,
+          embedding: embeddings[index] ?? [],
+        });
+      }
+    }
+
+    const nextIndex: StoredLocalIndex = {
+      version: 1,
+      model: this.embedder.model,
+      updatedAt: this.now().toISOString(),
+      entries: entries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+    };
+    await this.store.writeLocalIndex(groupId, userId, nextIndex);
+    return nextIndex;
+  }
+
+  private async embedQuery(query: string): Promise<number[] | null> {
+    try {
+      const [embedding] = await this.embedTexts([query]);
+      return embedding ?? null;
+    } catch (error) {
+      this.logger?.warn?.('TelegramMemory query embedding failed. Falling back to lexical ranking.', {
+        error: formatErrorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  private async embedTexts(texts: string[]): Promise<number[][]> {
+    if (texts.length === 0) {
+      return [];
+    }
+
+    return this.embedder.embed(texts);
+  }
+
+  private async refreshLocalIndexSafely(groupId: string, userId: string): Promise<void> {
+    try {
+      await this.rebuildLocalIndex(groupId, userId);
+    } catch (error) {
+      this.logger?.warn?.('TelegramMemory local index refresh failed after write.', {
+        error: formatErrorMessage(error),
+        userId,
+        groupId,
+      });
+    }
   }
 }
 
 export async function createTelegramMemory(
   config: TelegramMemoryConfig,
-  dependencies: TelegramMemoryDependencies = {}
+  dependencies: TelegramMemoryDependencies = {},
 ): Promise<TelegramMemory> {
-  const logger = dependencies.logger;
-  if (dependencies.manager) {
-    logger?.debug?.('Using injected IntelligentMemoryManager for TelegramMemory.');
-    return new TelegramMemory(dependencies.manager, logger, {
-      metadataStore: dependencies.metadataStore,
-      vectorStore: dependencies.vectorStore,
-      graphStore: dependencies.graphStore,
-      config,
-    });
+  const normalized = normalizeTelegramMemoryConfig(config);
+  assertValidTelegramMemoryConfig(normalized);
+  const memory = new TelegramMemory(normalized, dependencies);
+  const report = await memory.preflight();
+  if (!report.ok) {
+    const fatalChecks = report.checks
+      .filter((check) => check.fatal && !check.ok)
+      .map((check) => `${check.name}: ${check.message ?? 'failed'}`);
+    throw new Error(`TelegramMemory preflight failed. ${fatalChecks.join('; ')}`);
   }
-
-  assertValidTelegramMemoryConfig(config);
-  logger?.debug?.('TelegramMemory configuration validated.');
-
-  const llm = dependencies.llm ?? new OpenAIProvider({
-    apiKey: config.openai.apiKey,
-    model: config.openai.llmModel,
-    baseURL: config.openai.baseURL,
-    logger,
-  });
-
-  const vectorEngine = dependencies.vectorEngine ?? new OpenAIEmbedding({
-    apiKey: config.openai.apiKey,
-    model: config.openai.embeddingModel,
-    baseURL: config.openai.baseURL,
-  });
-
-  const metadataStore = dependencies.metadataStore ?? new SQLiteStore({
-    dbPath: config.sqlite?.path ?? './data/telegram-memory.db',
-  });
-
-  const vectorStore = dependencies.vectorStore ?? new QdrantStore({
-    url: config.qdrant.url,
-    apiKey: config.qdrant.apiKey,
-    collectionName: config.qdrant.collectionName ?? 'telegram_memories',
-    vectorSize: config.qdrant.vectorSize ?? 1536,
-    distance: config.qdrant.distance ?? 'Cosine',
-    timeout: config.qdrant.timeout,
-    logger,
-  });
-
-  if (vectorStore instanceof QdrantStore) {
-    try {
-      logger?.info?.('Initializing Qdrant for TelegramMemory.', {
-        collectionName: config.qdrant.collectionName ?? 'telegram_memories',
-        url: config.qdrant.url,
-      });
-      await vectorStore.initialize();
-    } catch (error) {
-      logger?.error?.('Qdrant initialization failed for TelegramMemory.', {
-        error: formatErrorMessage(error),
-      });
-      throw new Error(
-        `Failed to initialize Qdrant for TelegramMemory. Check qdrant.url, qdrant.apiKey, and collection access. ${formatErrorMessage(error)}`
-      );
-    }
-  }
-
-  const graphStore = dependencies.graphStore ?? (
-    config.neo4j ? new Neo4jStore(config.neo4j) : undefined
-  );
-
-  if (config.healthCheck?.verifyNeo4jOnStartup && graphStore instanceof Neo4jStore) {
-    logger?.info?.('Running Neo4j startup health check.');
-    const ok = await graphStore.verifyConnectivity();
-    if (!ok) {
-      logger?.error?.('Neo4j startup health check failed.');
-      throw new Error(
-        'Failed to verify Neo4j for TelegramMemory. Check neo4j.uri, neo4j.username, and neo4j.password.'
-      );
-    }
-  }
-
-  const manager = new IntelligentMemoryManager({
-    llm,
-    vectorEngine,
-    metadataStore,
-    vectorStore,
-    graphStore,
-    logger,
-    autoCleanup: config.autoCleanup,
-    cleanupInterval: config.cleanupInterval,
-  });
-
-  const telegramMemory = new TelegramMemory(manager, logger, {
-    metadataStore,
-    vectorStore,
-    graphStore,
-    config,
-  });
-
-  if (config.healthCheck?.verifyQdrantOnStartup) {
-    logger?.info?.('Running TelegramMemory startup health check.');
-    const health = await telegramMemory.checkHealth();
-    const failed = health.checks.find((check) => !check.ok && check.name === 'qdrant');
-    if (failed) {
-      logger?.error?.('TelegramMemory startup health check failed.', {
-        check: failed.name,
-        message: failed.message,
-      });
-      throw new Error(
-        `Failed startup health check for qdrant. ${failed.message ?? 'Unknown Qdrant error.'}`
-      );
-    }
-  }
-
-  logger?.info?.('TelegramMemory initialized successfully.');
-  return telegramMemory;
+  return memory;
 }
 
 export function validateTelegramMemoryConfig(
-  config: TelegramMemoryConfig
+  config: TelegramMemoryConfig,
 ): TelegramMemoryConfigValidationIssue[] {
+  const normalized = normalizeTelegramMemoryConfig(config);
   const issues: TelegramMemoryConfigValidationIssue[] = [];
 
-  if (!config.openai?.apiKey?.trim()) {
+  if (!normalized.openai?.apiKey?.trim()) {
     issues.push({
-      field: 'openai.apiKey',
+      field: 'apiKey',
       message: 'OpenAI API key is required.',
     });
   }
 
-  if (!config.qdrant?.url?.trim()) {
+  if (normalized.storage?.rootDir !== undefined && !normalized.storage.rootDir.trim()) {
     issues.push({
-      field: 'qdrant.url',
-      message: 'Qdrant URL is required.',
+      field: 'dir',
+      message: 'dir cannot be empty.',
     });
   }
 
-  if (config.qdrant?.vectorSize !== undefined && config.qdrant.vectorSize <= 0) {
+  if (
+    normalized.behavior?.recentDays !== undefined &&
+    (!Number.isFinite(normalized.behavior.recentDays) || normalized.behavior.recentDays <= 0)
+  ) {
     issues.push({
-      field: 'qdrant.vectorSize',
-      message: 'Qdrant vectorSize must be greater than 0.',
+      field: 'behavior.recentDays',
+      message: 'behavior.recentDays must be greater than 0.',
     });
   }
 
-  if (config.cleanupInterval !== undefined && config.cleanupInterval <= 0) {
+  if (
+    normalized.behavior?.maxProfileFacts !== undefined &&
+    (!Number.isFinite(normalized.behavior.maxProfileFacts) || normalized.behavior.maxProfileFacts <= 0)
+  ) {
     issues.push({
-      field: 'cleanupInterval',
-      message: 'cleanupInterval must be greater than 0.',
+      field: 'behavior.maxProfileFacts',
+      message: 'behavior.maxProfileFacts must be greater than 0.',
     });
   }
 
-  if (config.neo4j) {
-    if (!config.neo4j.uri?.trim()) {
-      issues.push({
-        field: 'neo4j.uri',
-        message: 'Neo4j URI is required when neo4j is configured.',
-      });
-    }
-    if (!config.neo4j.username?.trim()) {
-      issues.push({
-        field: 'neo4j.username',
-        message: 'Neo4j username is required when neo4j is configured.',
-      });
-    }
-    if (!config.neo4j.password?.trim()) {
-      issues.push({
-        field: 'neo4j.password',
-        message: 'Neo4j password is required when neo4j is configured.',
-      });
-    }
+  if (
+    normalized.behavior?.maxFactsPerMessage !== undefined &&
+    (!Number.isFinite(normalized.behavior.maxFactsPerMessage) || normalized.behavior.maxFactsPerMessage <= 0)
+  ) {
+    issues.push({
+      field: 'behavior.maxFactsPerMessage',
+      message: 'behavior.maxFactsPerMessage must be greater than 0.',
+    });
   }
 
   return issues;
@@ -506,61 +1017,35 @@ export function assertValidTelegramMemoryConfig(config: TelegramMemoryConfig): v
     return;
   }
 
-  const message = [
-    'Invalid TelegramMemory configuration:',
-    ...issues.map((issue) => `- ${issue.field}: ${issue.message}`),
-  ].join('\n');
-
-  throw new TelegramMemoryConfigError(message, issues);
+  throw new TelegramMemoryConfigError(
+    ['Invalid TelegramMemory configuration:', ...issues.map((issue) => `- ${issue.field}: ${issue.message}`)].join('\n'),
+    issues,
+  );
 }
 
 export function telegramMemoryConfigFromEnv(
-  options: TelegramMemoryFromEnvOptions = {}
+  options: TelegramMemoryFromEnvOptions = {},
 ): TelegramMemoryConfig {
   const env = options.env ?? process.env;
-
-  const hasNeo4jField = [
-    env.NEO4J_URI,
-    env.NEO4J_USERNAME,
-    env.NEO4J_PASSWORD,
-  ].some((value) => Boolean(value?.trim()));
-
   const config: TelegramMemoryConfig = {
-    openai: {
-      apiKey: env.OPENAI_API_KEY ?? '',
-      llmModel: env.OPENAI_MODEL,
-      embeddingModel: env.OPENAI_EMBEDDING_MODEL,
-      baseURL: env.OPENAI_BASE_URL,
+    apiKey: env.OPENAI_API_KEY ?? '',
+    model: env.OPENAI_MODEL,
+    baseURL: env.OPENAI_BASE_URL,
+    dir: env.TELEGRAM_MEMORY_DIR || undefined,
+    whatToRemember: env.TELEGRAM_MEMORY_POLICY || undefined,
+    behavior: {
+      recentDays: parseOptionalInteger(env.TELEGRAM_MEMORY_RECENT_DAYS),
+      maxProfileFacts: parseOptionalInteger(env.TELEGRAM_MEMORY_MAX_PROFILE_FACTS),
+      maxFactsPerMessage: parseOptionalInteger(env.TELEGRAM_MEMORY_MAX_FACTS_PER_MESSAGE),
     },
-    qdrant: {
-      url: env.QDRANT_URL ?? '',
-      apiKey: env.QDRANT_API_KEY,
-      collectionName: env.QDRANT_COLLECTION_NAME || undefined,
-      vectorSize: parseOptionalInteger(env.QDRANT_VECTOR_SIZE),
-    },
-    sqlite: {
-      path: env.TELEGRAM_MEMORY_SQLITE_PATH || undefined,
-    },
-    autoCleanup: parseOptionalBoolean(env.TELEGRAM_MEMORY_AUTO_CLEANUP),
-    cleanupInterval: parseOptionalInteger(env.TELEGRAM_MEMORY_CLEANUP_INTERVAL),
   };
 
-  if (hasNeo4jField) {
-    config.neo4j = {
-      uri: env.NEO4J_URI ?? '',
-      username: env.NEO4J_USERNAME ?? '',
-      password: env.NEO4J_PASSWORD ?? '',
-      database: env.NEO4J_DATABASE || undefined,
-    };
-  }
-
-  assertValidTelegramMemoryConfig(config);
-  return config;
+  return normalizeTelegramMemoryConfig(config);
 }
 
 export async function createTelegramMemoryFromEnv(
   options: TelegramMemoryFromEnvOptions = {},
-  dependencies: TelegramMemoryDependencies = {}
+  dependencies: TelegramMemoryDependencies = {},
 ): Promise<TelegramMemory> {
   return createTelegramMemory(telegramMemoryConfigFromEnv(options), dependencies);
 }
@@ -569,19 +1054,29 @@ function parseOptionalInteger(value?: string): number | undefined {
   if (!value?.trim()) {
     return undefined;
   }
-
   const parsed = Number.parseInt(value, 10);
   return Number.isNaN(parsed) ? undefined : parsed;
 }
 
-function parseOptionalBoolean(value?: string): boolean | undefined {
-  if (!value?.trim()) {
-    return undefined;
-  }
+function normalizeTelegramMemoryConfig(config: TelegramMemoryConfig): TelegramMemoryConfig {
+  const apiKey = config.apiKey ?? config.openai?.apiKey ?? '';
+  const model = config.model ?? config.openai?.model;
+  const baseURL = config.baseURL ?? config.openai?.baseURL;
+  const dir = config.dir ?? config.storage?.rootDir;
 
-  return value === 'true' || value === '1';
-}
-
-function formatErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return {
+    ...config,
+    apiKey,
+    model,
+    baseURL,
+    dir,
+    openai: {
+      apiKey,
+      model,
+      baseURL,
+    },
+    storage: {
+      rootDir: dir,
+    },
+  };
 }

@@ -1,7 +1,7 @@
 {
   "name": "telegram-agent-memory",
   "version": "0.1.0",
-  "description": "A memory system for Telegram agents with vector search and context management",
+  "description": "File-first long-term memory for Telegram bots and group members",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -9,11 +9,6 @@
       "types": "./dist/index.d.ts",
       "require": "./dist/index.js",
       "default": "./dist/index.js"
-    },
-    "./advanced": {
-      "types": "./dist/advanced.d.ts",
-      "require": "./dist/advanced.js",
-      "default": "./dist/advanced.js"
     },
     "./package.json": "./package.json"
   },
@@ -28,6 +23,8 @@
     "test": "jest",
     "test:unit": "jest tests/unit",
     "test:integration": "jest tests/integration",
+    "test:telegram-memory": "jest --runInBand tests/unit/telegram-memory.test.ts tests/unit/telegram-memory-evaluation.test.ts",
+    "test:telegram-memory:eval": "jest --runInBand tests/unit/telegram-memory-evaluation.test.ts",
     "test:watch": "jest --watch",
     "dev": "tsc --watch"
   },
@@ -35,7 +32,8 @@
     "telegram",
     "agent",
     "memory",
-    "vector-search",
+    "markdown",
+    "file-first",
     "ai"
   ],
   "engines": {
@@ -48,19 +46,17 @@
     "@types/jest": "^29.5.12",
     "@types/node": "^20.12.7",
     "@types/uuid": "^9.0.8",
-    "jest": "^29.7.0",
-    "ts-jest": "^29.1.2",
-    "typescript": "^5.4.5"
-  },
-  "dependencies": {
     "@qdrant/js-client-rest": "^1.17.0",
     "@types/better-sqlite3": "^7.6.13",
     "better-sqlite3": "^12.8.0",
-    "date-fns": "^3.6.0",
-    "dotenv": "^16.4.5",
     "grammy": "^1.21.1",
+    "jest": "^29.7.0",
     "neo4j-driver": "^6.0.1",
-    "openai": "^4.28.4",
+    "ts-jest": "^29.1.2",
+    "typescript": "^5.4.5",
     "uuid": "^9.0.1"
+  },
+  "dependencies": {
+    "openai": "^4.28.4"
   }
 }

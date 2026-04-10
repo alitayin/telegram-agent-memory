@@ -1,77 +1,83 @@
 # Telegram Agent Memory
 
-一个给 Telegram bot 用的群成员长期记忆库。
+A file-first long-term memory library for Telegram bots.
 
-它负责做四件事：
-- 记住群成员说过的有价值信息
-- 自动去重和处理冲突
-- 从向量库召回相关记忆
-- 在回复前构建可直接放进 prompt 的上下文
+You only need an OpenAI API key. No external database is required.
 
-默认接入路径只有三步：
+The default product flow is simple:
 
-1. `createTelegramMemory(...)`
-2. 收到消息时 `rememberTelegramMessage(...)`
-3. 回复前 `buildPromptContext(...)`
+- When a member sends a message, the LLM extracts what is worth remembering
+- Long-term member state is written to `PROFILE.md`
+- Recent events are written to `memory/YYYY-MM-DD.md`
+- Before replying, `context()` always includes stable profile memory and automatically adds relevant recent memory
 
-## 5 分钟接入
-
-### 1. 安装
+## Install
 
 ```bash
-npm install telegram-agent-memory better-sqlite3 @qdrant/js-client-rest openai
+npm install telegram-agent-memory openai
 ```
 
-### 2. 初始化
+## Minimal Setup
 
 ```ts
 import { createTelegramMemory } from 'telegram-agent-memory';
 
 const memory = await createTelegramMemory({
-  openai: {
-    apiKey: process.env.OPENAI_API_KEY!,
-  },
-  qdrant: {
-    url: process.env.QDRANT_URL!,
-  },
-  sqlite: {
-    path: './data/telegram-memory.db',
-  },
+  apiKey: process.env.OPENAI_API_KEY!,
+  whatToRemember: `
+  Remember:
+  - user preferences
+  - ongoing plans
+  - important status changes
+
+  Ignore:
+  - greetings
+  - filler chat
+  - one-off small talk
+  `,
 });
 ```
 
-或者直接从环境变量初始化：
+## Store Memory
 
 ```ts
-import { createTelegramMemoryFromEnv } from 'telegram-agent-memory';
-
-const memory = await createTelegramMemoryFromEnv();
-```
-
-### 3. 用户发消息时写入记忆
-
-```ts
-await memory.rememberTelegramMessage('我喜欢喝咖啡', {
+await memory.remember('I like coffee and usually work in Beijing.', {
   userId: 'tg_user_123',
   groupId: 'tg_group_456',
   username: 'alice',
 });
 ```
 
-### 4. 回复前召回记忆
+By default, this creates files like:
 
-```ts
-const recalled = await memory.recall('这个用户喜欢什么饮料？', {
-  userId: 'tg_user_123',
-  groupId: 'tg_group_456',
-  limit: 5,
-});
+```text
+.telegram-agent-memory/
+  groups/
+    tg_group_456/
+      members/
+        tg_user_123/
+          PROFILE.md
+          PROFILE.json
+          INDEX.json
+          memory/
+            2026-04-10.md
+            2026-04-10.json
 ```
 
-### 5. 构建 prompt 上下文
+`INDEX.json` is an internal local embedding index used for automatic recall. It is managed by the library and does not require any external database.
+
+## Build Prompt Context
+
+This is the main read path.
+
+`context()` automatically:
+
+- includes stable member profile facts
+- searches recent daily memory with the current message
+- adds only relevant recent memory when it helps
 
 ```ts
-const context = await memory.buildPromptContext('回复前需要知道什么？', {
+const context = await memory.context('What should I know before replying?', {
   userId: 'tg_user_123',
   groupId: 'tg_group_456',
 });
@@ -79,101 +85,65 @@ const context = await memory.buildPromptContext('回复前需要知道什么？'
 console.log(context.text);
 ```
 
-## 默认产品路径
+The host bot does not need to decide when to use profile memory vs recent memory. The library decides that inside `context()`.
 
-默认你只需要记住 3 个方法：
-- `rememberTelegramMessage(...)`
-- `recall(...)`
-- `buildPromptContext(...)`
+## Optional Recall
 
-其他能力比如 `getMemoryHistory()`、`deleteMemory()`、`updateMemory()` 是运维和高级用法。
-如果你在生产环境里接入，推荐额外使用：
-- `createTelegramMemoryFromEnv(...)`
-- `checkHealth()`
+`recall()` still exists as a lower-level compatibility API if you want the ranked memory items directly.
 
-## 配置原则
-
-- `openai`：必须。用于 LLM 和 embedding。
-- `qdrant`：必须。用于语义召回。
-- `sqlite`：可选。默认 `./data/telegram-memory.db`。
-- `neo4j`：可选。只有你需要实体关系图增强时才接。
-
-最小配置：
+## Initialize From Environment
 
 ```ts
-const memory = await createTelegramMemory({
-  openai: { apiKey: process.env.OPENAI_API_KEY! },
-  qdrant: { url: process.env.QDRANT_URL! },
-});
+import { createTelegramMemoryFromEnv } from 'telegram-agent-memory';
+
+const memory = await createTelegramMemoryFromEnv();
 ```
 
-环境变量默认读取：
+Common environment variables:
 
 ```bash
 OPENAI_API_KEY=sk-...
-QDRANT_URL=http://localhost:6333
-QDRANT_API_KEY=
-TELEGRAM_MEMORY_SQLITE_PATH=./data/telegram-memory.db
-
-# 可选
-NEO4J_URI=neo4j://localhost:7687
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=secret
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_BASE_URL=
+TELEGRAM_MEMORY_DIR=./data/telegram-memory
+TELEGRAM_MEMORY_POLICY=Remember user preferences and important status changes. Ignore filler chat.
+TELEGRAM_MEMORY_RECENT_DAYS=3
+TELEGRAM_MEMORY_MAX_PROFILE_FACTS=40
+TELEGRAM_MEMORY_MAX_FACTS_PER_MESSAGE=8
 ```
 
-如果配置不完整，启动会直接抛出用户可读的配置错误，而不是底层模块异常。
+If `TELEGRAM_MEMORY_DIR` is not set, the default path is `.telegram-agent-memory/` under the current working directory.
 
-## 生产环境建议
+## Public API
 
-- 初始化时给 `createTelegramMemory(...)` 传入 `logger`
-- 启动后执行一次 `checkHealth()`
-- 如果你启用了 Neo4j，可以打开启动健康检查
+- `createTelegramMemory(...)`
+- `createTelegramMemoryFromEnv(...)`
+- `TelegramMemory`
+- `remember(...)`
+- `context(...)`
+- `recall(...)` for lower-level access
 
-```ts
-const memory = await createTelegramMemoryFromEnv(
-  {},
-  {
-    logger: console,
-  }
-);
+## Evaluation
 
-const health = await memory.checkHealth();
-if (!health.ok) {
-  throw new Error('Telegram memory health check failed');
-}
+The repo includes fixture-based product tests for Telegram memory behavior:
 
-const preflight = await memory.preflight();
-if (!preflight.ok) {
-  throw new Error('Telegram memory preflight failed');
-}
+- extraction into `profile` vs `daily`
+- skip behavior for low-value messages
+- automatic recent-memory recall inside `context()`
+- user/group isolation
+- English, Chinese, and mixed-language message coverage
+
+Run them with:
+
+```bash
+npm run test:telegram-memory
 ```
 
-## 高级路径
+## Design Boundaries
 
-如果你确实需要自己组装底层模块，仍然可以直接使用：
-- `import { IntelligentMemoryManager, OpenAIProvider, OpenAIEmbedding, SQLiteStore, QdrantStore, Neo4jStore } from 'telegram-agent-memory/advanced'`
-
-但这不是推荐的首次接入方式。
-
-## 适用场景
-
-- Telegram 群成员长期记忆
-- 用户偏好、身份信息、历史事实的持续积累
-- 在 bot 回复前做长期记忆增强
-
-## 当前限制
-
-- 产品聚焦 Telegram 场景，不做通用多平台记忆框架
-- 生产环境仍然需要你自己部署 Qdrant
-- Neo4j 是可选增强，不是默认路径
-
-## 更多文档
-
-- [Quick Start](./QUICKSTART.md)
-- [Production Checklist](./docs/PRODUCTION_CHECKLIST.md)
-- [FAQ](./docs/FAQ.md)
-- [Troubleshooting](./docs/TROUBLESHOOTING.md)
-- [Telegram Bot Example](./examples/telegram-bot-product.ts)
+- The default product path is file-first and does not depend on Qdrant or Neo4j
+- The default product path uses an internal local embedding index instead of an external vector database
+- The default product path requires an LLM configuration
 
 ## License
 

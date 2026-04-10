@@ -7,12 +7,19 @@ import { LLMOptions, LLMProvider } from '../../src/intelligence/types';
 import { MemoryStore, QueryOptions, StoreStats } from '../../src/storage/MemoryStore';
 import { LocalEmbedding } from '../../src/vector/LocalEmbedding';
 import { VectorEngine } from '../../src/vector/VectorEngine';
+import { TelegramEmbeddingProvider } from '../../src/telegram/local-index';
 
 export class MockLLMProvider implements LLMProvider {
   async generate(prompt: string, options?: LLMOptions): Promise<string> {
-    if (prompt.includes('判断以下两个记忆是否重复')) {
-      const memoryA = prompt.match(/记忆 A：(.+)/)?.[1]?.trim() ?? '';
-      const memoryB = prompt.match(/记忆 B：(.+)/)?.[1]?.trim() ?? '';
+    if (prompt.includes('判断以下两个记忆是否重复') || prompt.includes('Determine whether the following two memories are duplicates')) {
+      const memoryA =
+        prompt.match(/记忆 A：(.+)/)?.[1]?.trim() ??
+        prompt.match(/Memory A:\s*(.+)/)?.[1]?.trim() ??
+        '';
+      const memoryB =
+        prompt.match(/记忆 B：(.+)/)?.[1]?.trim() ??
+        prompt.match(/Memory B:\s*(.+)/)?.[1]?.trim() ??
+        '';
       const normalizedA = memoryA.replace(/\s+/g, '');
       const normalizedB = memoryB.replace(/\s+/g, '');
       const isDuplicate = normalizedA === normalizedB;
@@ -24,12 +31,18 @@ export class MockLLMProvider implements LLMProvider {
       });
     }
 
-    if (prompt.includes('判断以下两条信息是否冲突')) {
-      const existing = prompt.match(/信息1（现有）:\s*(.+)/)?.[1]?.trim() ?? '';
-      const incoming = prompt.match(/信息2（新的）:\s*(.+)/)?.[1]?.trim() ?? '';
+    if (prompt.includes('判断以下两条信息是否冲突') || prompt.includes('Determine whether the following two facts conflict')) {
+      const existing =
+        prompt.match(/信息1（现有）:\s*(.+)/)?.[1]?.trim() ??
+        prompt.match(/Existing fact:\s*(.+)/)?.[1]?.trim() ??
+        '';
+      const incoming =
+        prompt.match(/信息2（新的）:\s*(.+)/)?.[1]?.trim() ??
+        prompt.match(/Incoming fact:\s*(.+)/)?.[1]?.trim() ??
+        '';
       const locationConflict =
-        /北京|上海|广州|深圳/.test(existing) &&
-        /北京|上海|广州|深圳/.test(incoming) &&
+        /Beijing|Shanghai|Guangzhou|Shenzhen|北京|上海|广州|深圳/i.test(existing) &&
+        /Beijing|Shanghai|Guangzhou|Shenzhen|北京|上海|广州|深圳/i.test(incoming) &&
         existing !== incoming;
 
       return JSON.stringify({
@@ -42,15 +55,56 @@ export class MockLLMProvider implements LLMProvider {
 
     if (options?.responseFormat === 'json_object') {
       const messageMatch = prompt.match(/User Message:\s*"([\s\S]*?)"/);
-      const text = messageMatch?.[1]?.trim() ?? prompt.trim();
-      const facts = text.length === 0 ? [] : [{
-        type: text.includes('喜欢') ? 'preference' : text.includes('工作') || text.includes('住') ? 'fact' : 'fact',
+      const telegramMessageMatch = prompt.match(/message:\s*"([\s\S]*?)"/);
+      const text =
+        messageMatch?.[1]?.trim() ??
+        telegramMessageMatch?.[1]?.trim() ??
+        prompt.trim();
+      const lowerText = text.toLowerCase();
+      const profileFacts = text.length === 0 ? [] : [{
+        kind: 'profile',
+        summary: text.length > 24 ? text.slice(0, 24) : text,
         content: text,
-        category: text.includes('咖啡') ? 'beverage' : text.includes('北京') || text.includes('上海') ? 'location' : text.includes('工作') ? 'work' : 'other',
+        category:
+          lowerText.includes('coffee') || text.includes('咖啡')
+            ? 'beverage'
+            : lowerText.includes('beijing') || lowerText.includes('shanghai') || text.includes('北京') || text.includes('上海')
+              ? 'location'
+              : lowerText.includes('work') || text.includes('工作')
+                ? 'work'
+                : 'other',
+        importance: 0.8,
+        confidence: 0.95,
+        tags: lowerText.includes('coffee') || text.includes('咖啡') ? ['coffee'] : [],
+      }];
+      const facts = text.length === 0 ? [] : [{
+        type:
+          lowerText.includes('like') || text.includes('喜欢')
+            ? 'preference'
+            : lowerText.includes('work') || lowerText.includes('live') || text.includes('工作') || text.includes('住')
+              ? 'fact'
+              : 'fact',
+        content: text,
+        category:
+          lowerText.includes('coffee') || text.includes('咖啡')
+            ? 'beverage'
+            : lowerText.includes('beijing') || lowerText.includes('shanghai') || text.includes('北京') || text.includes('上海')
+              ? 'location'
+              : lowerText.includes('work') || text.includes('工作')
+                ? 'work'
+                : 'other',
         importance: 0.8,
         confidence: 0.95,
       }];
-      return JSON.stringify({ facts });
+      return JSON.stringify({
+        should_store: facts.length > 0,
+        profile_facts: profileFacts,
+        daily_facts: lowerText.includes('today') || lowerText.includes('yesterday') || text.includes('今天') || text.includes('昨天') ? profileFacts.map((fact) => ({
+          ...fact,
+          kind: 'daily',
+        })) : [],
+        facts,
+      });
     }
 
     return JSON.stringify({
@@ -58,6 +112,15 @@ export class MockLLMProvider implements LLMProvider {
       confidence: 0.2,
       reasoning: 'Mock response',
     });
+  }
+}
+
+export class MockTelegramEmbeddingProvider implements TelegramEmbeddingProvider {
+  readonly model = 'mock-embedding-1';
+  private readonly engine = new LocalEmbedding({ dimensions: 32 });
+
+  async embed(texts: string[]): Promise<number[][]> {
+    return this.engine.embedBatch(texts);
   }
 }
 
